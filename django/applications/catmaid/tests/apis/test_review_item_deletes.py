@@ -3,7 +3,8 @@ from io import StringIO
 
 from guardian.shortcuts import assign_perm
 
-from catmaid.models import Treenode
+from catmaid.control import annotation
+from catmaid.models import ClassInstanceClassInstance, Treenode
 from catmaid.state import make_nocheck_state
 from catmaid.tests.review_item_helpers import label_nodes, link_skeleton_to_neuron, unlabel_nodes
 
@@ -32,6 +33,26 @@ class ReviewItemDeleteTests(CatmaidApiTestCase):
         self.assertEqual((409, "ReviewItemNodesProtected", [349]), (response.status_code, body["type"], body["meta"]["treenode_ids"]),
                          "The viewer turns this into a confirmation")
         self.assertTrue(Treenode.objects.filter(pk=349).exists(), "Nothing is deleted")
+
+    def test_task_link_blocks_delete_before_review_item_confirmation(self):
+        treenode_id = 2437  # The only treenode of fixture skeleton 2433.
+        neuron_id = ClassInstanceClassInstance.objects.get(
+            project_id=self.test_project_id, class_instance_a_id=2433,
+            relation__relation_name="model_of",
+        ).class_instance_b_id
+        task_label = (
+            "neuroglass:study:00000000-0000-0000-0000-000000000001"
+            ":task:00000000-0000-0000-0000-000000000002"
+        )
+        annotation._annotate_entities(
+            self.test_project_id, [neuron_id], {task_label: {"user_id": self.test_user_id}},
+        )
+        label_nodes(self.test_project_id, [treenode_id])
+
+        response = self.delete_node(treenode_id)
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("TaskSkeletonDeletionConflict", response.json()["type"])
+        self.assertTrue(Treenode.objects.filter(pk=treenode_id).exists())
 
     def test_confirmed_delete_goes_through(self):
         self.assertEqual(200, self.delete_node(349, confirm_review_items="true").status_code, "The user confirmed")
