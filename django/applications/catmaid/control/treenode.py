@@ -662,7 +662,6 @@ def delete_treenode(request:HttpRequest, project_id=None) -> JsonResponse:
     with skeleton_edit_lock_timeout(cursor):
         state.validate_state(treenode_id, request.POST.get('state'), lock=True,
                 neighborhood=True, cursor=cursor)
-    guard_review_item_nodes(project_id, confirmed=review_items_confirmed(request), treenode_ids=[treenode_id])
 
     treenode = Treenode.objects.get(pk=treenode_id)
     parent_id = treenode.parent_id
@@ -704,9 +703,9 @@ def delete_treenode(request:HttpRequest, project_id=None) -> JsonResponse:
 
     response_on_error = ''
     deleted_neuron = False
+    neuron = None
     try:
         if not parent_id:
-            children:List = []
             # This treenode is root.
             response_on_error = 'Could not retrieve children for ' \
                 'treenode #%s' % treenode_id
@@ -732,6 +731,12 @@ def delete_treenode(request:HttpRequest, project_id=None) -> JsonResponse:
                     cici_via_b__class_instance_a_id=treenode.skeleton_id,
                 )
             protect_task_annotations_on_delete(project_id, neuron.id)
+
+        guard_review_item_nodes(project_id, confirmed=review_items_confirmed(request),
+                treenode_ids=[treenode_id])
+
+        if neuron is not None:
+            children:List = []
             # The skeleton deletion also removes its final treenode and model link.
             ClassInstance.objects.filter(pk=treenode.skeleton_id).delete()
 
