@@ -40,10 +40,10 @@ included in this changelog.
   `meta: {label, count, treenode_ids}` (at most 1000 IDs), unless it sends
   `confirm_review_items=true`.
 
-- `POST /{project_id}/label/{ntype}/{location_id}/update` and `.../remove`: adding or removing
-  the reserved `neuroglass:review-item` label returns HTTP 403; only NeuroGlass imports
-  (`resolve_review_items`, which finds the treenode at each review-item position and labels it,
-  and `prune_treenode_labels`) write it.
+- `POST /{project_id}/label/{ntype}/{location_id}/update` and `.../remove` reject attempts to
+  add or explicitly remove the reserved `neuroglass:review-item` label with HTTP 403. Replacing
+  the tag list preserves the reserved label when it is omitted. NeuroGlass manages the label
+  through `resolve_review_items` and `prune_treenode_labels`.
 
 - `GET|POST /{project_id}/skeletons/compact-detail`:
   The new parameter 'with_edition_times' can now be used to return the edition
