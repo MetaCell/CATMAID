@@ -11,7 +11,7 @@ from catmaid.control.common import get_class_to_id_map
 from catmaid.models import (ClassInstance, ClassInstanceClassInstance, Log,
         Sampler, SamplerDomain, SamplerDomainType, SamplerState,
         SkeletonSummary, Treenode, TreenodeConnector, User)
-from catmaid.state import make_nocheck_state
+from catmaid.state import make_nocheck_state, validate_state
 
 from .common import CatmaidApiTestCase
 
@@ -355,6 +355,56 @@ class TreenodeBatchApiTests(CatmaidApiTestCase):
                 state=self.state_of(SKELETON_1_TAIL))
 
         self.assertStatus(response)
+
+    def test_delete_batch_checks_a_large_state(self):
+        self.fake_authentication()
+        before = self.counts()
+        response = self.create_batch([[index, 0, 0, index - 1] for index in range(3000)])
+        self.assertStatus(response)
+        treenode_ids = response.json()['treenode_ids']
+
+        # One check of this many treenodes would exceed PostgreSQL's stack depth.
+        response = self.delete_batch(treenode_ids, state=self.state_of(treenode_ids))
+
+        self.assertStatus(response)
+        self.assertEqual(before, self.counts())
+        self.assertFalse(Treenode.objects.filter(id__in=treenode_ids).exists())
+
+    def test_delete_batch_reports_a_stale_node_in_a_later_chunk(self):
+        self.fake_authentication()
+        # Treenodes created in this test transaction keep its timestamp when
+        # edited, so use fixture treenodes, whose edition times are older.
+        old_state = self.state_of(SKELETON_1_TAIL)
+        self.assertStatus(self.client.post(f'/{self.test_project_id}/node/update', {
+            't[0][0]': SKELETON_1_TAIL[2], 't[0][1]': 1, 't[0][2]': 2, 't[0][3]': 3,
+            'state': make_nocheck_state(),
+        }))
+        before = self.counts()
+
+        with mock.patch('catmaid.control.treenode.STATE_CHECK_CHUNK_SIZE', 2), \
+                mock.patch('catmaid.state.validate_state',
+                        wraps=validate_state) as checked_chunks:
+            response = self.delete_batch(SKELETON_1_TAIL[::-1], state=old_state)
+
+        self.assertStatus(response, code=400)
+        self.assertEqual('StateMatchingError', response.json()['type'])
+        self.assertEqual(before, self.counts())
+        # The chunks hold ascending IDs. The first passed, and the second held
+        # the moved treenode.
+        self.assertEqual([SKELETON_1_TAIL[:2], SKELETON_1_TAIL[2:]],
+                [check.args[0] for check in checked_chunks.call_args_list])
+
+    def test_delete_batch_refuses_a_state_for_a_treenode_outside_the_batch(self):
+        self.fake_authentication()
+        chain = self.append_chain()
+        before = self.counts()
+
+        response = self.delete_batch(chain[1:], state=self.state_of(chain))
+
+        self.assertStatus(response, code=400)
+        self.assertIn(f"Couldn't find node in state: {chain[0]}",
+                response.json()['error'])
+        self.assertEqual(before, self.counts())
 
     def test_delete_batch_refuses_partial_skeleton_with_root(self):
         self.fake_authentication()

@@ -37,6 +37,11 @@ from catmaid.util import Point3D, is_collinear
 # The most treenodes one batch request can create or delete.
 MAX_BATCH_NODES = 10000
 
+# The most treenodes whose state one query checks. CATMAID's multinode state
+# check joins one query per treenode with INTERSECT, which exceeds PostgreSQL's
+# default stack depth at a few thousand treenodes.
+STATE_CHECK_CHUNK_SIZE = 1000
+
 # The largest magnitude of a PostgreSQL real, the type of treenode coordinates
 # and radii.
 MAX_REAL = 3.4028234663852886e38
@@ -1220,13 +1225,15 @@ def _lock_treenode_batch(project_id: int, treenode_ids: list[int], batch_state,
     """Lock a batch of treenodes, after their skeleton's topology, and check
     their state. Returns the skeleton ID and the parent ID of each treenode,
     read under the locks."""
+    state_chunks = _treenode_batch_state_chunks(treenode_ids, batch_state)
     skeleton_id, _ = _treenode_batch_parents(cursor, project_id, treenode_ids)
     # Reroot, split, join and deletion lock a skeleton's topology before its
     # treenodes. Take the locks in the same order.
     lock_skeleton_topology(project_id, [skeleton_id])
     with skeleton_edit_lock_timeout(cursor):
-        state.validate_state(treenode_ids, batch_state, multinode=True,
-                lock=True, cursor=cursor)
+        for chunk_ids, chunk_state in state_chunks:
+            state.validate_state(chunk_ids, chunk_state, multinode=True,
+                    lock=True, cursor=cursor)
 
     locked_skeleton_id, parents = _treenode_batch_parents(cursor, project_id,
             treenode_ids)
@@ -1234,6 +1241,31 @@ def _lock_treenode_batch(project_id: int, treenode_ids: list[int], batch_state,
         raise ValueError('The treenodes changed skeletons during the deletion, '
                 'please retry')
     return skeleton_id, parents
+
+
+def _treenode_batch_state_chunks(treenode_ids: list[int],
+        batch_state) -> list[tuple[list[int], Any]]:
+    """Split the multinode state of a batch of treenodes into chunks of at most
+    STATE_CHECK_CHUNK_SIZE ascending treenode IDs, each with exactly the
+    entries of its treenodes. Checking and locking the chunks in this order
+    keeps one lock order. Any other state, such as {"nocheck": true}, stays
+    whole and unparsed, for one check as before."""
+    parsed_state = state.parse_state(batch_state)
+    if not isinstance(parsed_state, list):
+        return [(treenode_ids, batch_state)]
+
+    ordered_ids = sorted(treenode_ids)
+    chunks = [ordered_ids[start:start + STATE_CHECK_CHUNK_SIZE]
+            for start in range(0, len(ordered_ids), STATE_CHECK_CHUNK_SIZE)]
+    chunk_of = {treenode_id: index
+            for index, chunk in enumerate(chunks) for treenode_id in chunk}
+    chunk_states: list[list] = [[] for _ in chunks]
+    for entry in parsed_state:
+        # One check of the whole state would refuse this entry too.
+        if entry[0] not in chunk_of:
+            raise ValueError(f"Couldn't find node in state: {entry[0]}")
+        chunk_states[chunk_of[entry[0]]].append(entry)
+    return list(zip(chunks, chunk_states))
 
 
 def _check_treenode_batch_deletable(cursor, project_id: int, skeleton_id: int,
