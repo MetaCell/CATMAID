@@ -27,6 +27,10 @@ Miscellaneous:
 
 - Adding and removing tags is now synchronized across all open tracing layers.
 
+- The new API `POST /{project_id}/treenodes/create-batch` creates up to 10,000
+  treenodes in one transaction, as a new skeleton or under one existing
+  treenode.
+
 ### Bug fixes
 
 
