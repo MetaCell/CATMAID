@@ -23,7 +23,7 @@ from catmaid.locks import lock_skeleton_topology, skeleton_edit_lock_timeout
 from catmaid.models import UserRole, Treenode, ClassInstance, \
         TreenodeConnector, Location, SamplerInterval
 from catmaid.control.authentication import requires_user_role, \
-        can_edit_class_instance_or_fail, can_edit_or_fail
+        can_edit_class_instance_or_fail, can_edit_or_fail, can_edit_all_or_fail
 from catmaid.control.common import (get_relation_to_id_map,
         get_class_to_id_map, insert_into_log, _create_relation,
         get_request_bool, get_request_list)
@@ -34,7 +34,7 @@ from catmaid.neuroglass_tasks import protect_task_annotations_on_delete
 from catmaid.util import Point3D, is_collinear
 
 
-# The most treenodes one batch request can create.
+# The most treenodes one batch request can create or delete.
 MAX_BATCH_NODES = 10000
 
 # The largest magnitude of a PostgreSQL real, the type of treenode coordinates
@@ -1029,6 +1029,280 @@ def delete_treenode(request:HttpRequest, project_id=None) -> JsonResponse:
         raise
     except Exception as e:
         raise ValueError(response_on_error + ': ' + str(e))
+
+
+class BatchDeleteHasChildren(ClientError):
+    """A treenode outside a batch to delete has its parent in the batch."""
+    status_code = 409
+    meta = {"code": "batch_delete_has_children"}
+
+
+class BatchDeleteHasLinks(ClientError):
+    """A treenode in a batch to delete has connector links."""
+    status_code = 409
+    meta = {"code": "batch_delete_has_links"}
+
+
+class BatchDeletePartialSkeleton(ClientError):
+    """A batch to delete holds its skeleton's root but not all its treenodes."""
+    status_code = 409
+    meta = {"code": "batch_delete_partial_skeleton"}
+
+
+@api_view(['POST'])
+@requires_user_role(UserRole.Annotate)
+@transaction.atomic
+def delete_treenodes_batch(request:HttpRequest, project_id=None) -> JsonResponse:
+    """Delete a batch of treenodes of one skeleton in one transaction.
+
+    Either every treenode is deleted or none is. The batch is either a whole
+    skeleton or treenodes that no remaining treenode hangs from. Deleting a
+    whole skeleton also deletes its neuron if the neuron has no other skeleton.
+    Refusals delete nothing and return 409 with meta.code
+    "batch_delete_has_children" if a treenode outside the batch has its parent
+    in it, "batch_delete_has_links" if a treenode in the batch has connector
+    links, "batch_delete_partial_skeleton" if the batch holds the skeleton's
+    root but not all of its treenodes, and "task_skeleton_final_node" if the
+    batch is a whole skeleton whose neuron is linked to a NeuroGlass task. Lock
+    acquisition timeouts return a retryable 409 with meta.code
+    "edit_lock_timeout". As with treenode/delete, the user needs permission to
+    edit the treenodes and their neuron, and treenodes that a sampler uses
+    cannot be deleted.
+    ---
+    parameters:
+      - name: treenode_ids
+        description: The 1 to 10000 treenodes to delete, all of one skeleton.
+        type: array
+        items:
+          type: integer
+        required: true
+        paramType: form
+      - name: state
+        description: >
+          The edition time of every treenode in the batch,
+          [[treenode_id, edition_time], ...], or {"nocheck": true} to skip the
+          check.
+        type: string
+        required: true
+        paramType: form
+    type:
+      deleted_treenode_ids:
+        type: array
+        items:
+          type: integer
+        description: The deleted treenode IDs, in request order.
+        required: true
+      skeleton_id:
+        type: integer
+        required: true
+      deleted_skeleton:
+        type: boolean
+        description: Whether the batch was the whole skeleton, which is deleted.
+        required: true
+      deleted_neuron:
+        type: boolean
+        description: Whether the skeleton's neuron was deleted with it.
+        required: true
+      parent_id:
+        type: integer
+        description: >
+          The remaining treenode the batch hung from, or null for a whole
+          skeleton or a batch that hung from several treenodes.
+        required: true
+      parent_edition_time:
+        type: string
+        description: The edition time of that treenode, or null.
+        required: true
+    """
+    project_id = int(project_id)
+    treenode_ids = get_request_list(request.POST, 'treenode_ids', map_fn=int)
+    if not treenode_ids or len(treenode_ids) > MAX_BATCH_NODES:
+        raise ValueError(f'Expected 1 to {MAX_BATCH_NODES} treenode IDs')
+    if len(set(treenode_ids)) != len(treenode_ids):
+        raise ValueError('The treenode IDs must be unique')
+    cursor = connection.cursor()
+
+    skeleton_id, parents = _lock_treenode_batch(project_id, treenode_ids,
+            request.POST.get('state'), cursor)
+    can_edit_all_or_fail(request.user, treenode_ids, 'treenode')
+    # As treenode/delete does, also require permission to edit the neuron,
+    # which another user may have locked.
+    can_edit_treenode_or_fail(request.user, project_id, treenode_ids[0])
+    deletes_skeleton = _check_treenode_batch_deletable(cursor, project_id,
+            skeleton_id, parents)
+
+    if deletes_skeleton:
+        # As treenode/delete does for a skeleton's last treenode, take the
+        # neuron row lock that task annotation writers take, and keep
+        # skeletons that are linked to a task.
+        with skeleton_edit_lock_timeout(cursor):
+            neuron = ClassInstance.objects.select_for_update(of=('self',)).get(
+                project_id=project_id,
+                cici_via_b__relation__relation_name='model_of',
+                cici_via_b__class_instance_a_id=skeleton_id,
+            )
+        protect_task_annotations_on_delete(project_id, neuron.id)
+        root_id = next(node for node, parent in parents.items() if parent is None)
+        root_location = Treenode.objects.values_list('location_x', 'location_y',
+                'location_z').get(pk=root_id)
+        parent_id = None
+    else:
+        # The remaining treenode the batch hung from, unless it hung from
+        # several.
+        hung_from = {parent for parent in parents.values() if parent not in parents}
+        parent_id = hung_from.pop() if len(hung_from) == 1 else None
+    parent_edition_time = None
+    if parent_id is not None:
+        parent_edition_time = Treenode.objects.values_list('edition_time',
+                flat=True).get(pk=parent_id)
+
+    # Communicate the editor to the trigger that updates the skeleton summary.
+    # One statement deletes the batch, so that the statement trigger updates
+    # the summary and the edges once.
+    cursor.execute("SET LOCAL catmaid.user_id=%(user_id)s", {
+        'user_id': request.user.id,
+    })
+    cursor.execute("""
+        DELETE FROM treenode
+        WHERE project_id = %(project_id)s
+        AND id = ANY(%(treenode_ids)s::bigint[])
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+
+    deleted_neuron = False
+    if deletes_skeleton:
+        # Its treenodes are gone, so this deletes the skeleton, its model link
+        # and its summary.
+        ClassInstance.objects.filter(pk=skeleton_id).delete()
+        deleted_neuron = _delete_if_empty(neuron.id)
+        if deleted_neuron:
+            insert_into_log(project_id, request.user.id, 'remove_neuron',
+                    root_location,
+                    f'Deleted neuron {neuron.id} and skeleton(s) {skeleton_id}.')
+
+    return JsonResponse({
+        'deleted_treenode_ids': treenode_ids,
+        'skeleton_id': skeleton_id,
+        'deleted_skeleton': deletes_skeleton,
+        'deleted_neuron': deleted_neuron,
+        'parent_id': parent_id,
+        'parent_edition_time': parent_edition_time,
+    })
+
+
+def _treenode_batch_parents(cursor, project_id: int,
+        treenode_ids: list[int]) -> tuple[int, dict[int, int | None]]:
+    """Return the skeleton of a batch of treenodes and the parent ID of each.
+    Every treenode must exist, and all must belong to one skeleton."""
+    cursor.execute("""
+        SELECT id, parent_id, skeleton_id
+        FROM treenode
+        WHERE project_id = %(project_id)s
+        AND id = ANY(%(treenode_ids)s::bigint[])
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+    rows = cursor.fetchall()
+    if len(rows) != len(treenode_ids):
+        raise ValueError('Some of the treenodes do not exist')
+    skeleton_ids = {skeleton_id for _, _, skeleton_id in rows}
+    if len(skeleton_ids) != 1:
+        raise ValueError('The treenodes must all belong to one skeleton')
+    return skeleton_ids.pop(), {treenode_id: parent_id
+            for treenode_id, parent_id, _ in rows}
+
+
+def _lock_treenode_batch(project_id: int, treenode_ids: list[int], batch_state,
+        cursor) -> tuple[int, dict[int, int | None]]:
+    """Lock a batch of treenodes, after their skeleton's topology, and check
+    their state. Returns the skeleton ID and the parent ID of each treenode,
+    read under the locks."""
+    skeleton_id, _ = _treenode_batch_parents(cursor, project_id, treenode_ids)
+    # Reroot, split, join and deletion lock a skeleton's topology before its
+    # treenodes. Take the locks in the same order.
+    lock_skeleton_topology(project_id, [skeleton_id])
+    with skeleton_edit_lock_timeout(cursor):
+        state.validate_state(treenode_ids, batch_state, multinode=True,
+                lock=True, cursor=cursor)
+
+    locked_skeleton_id, parents = _treenode_batch_parents(cursor, project_id,
+            treenode_ids)
+    if locked_skeleton_id != skeleton_id:
+        raise ValueError('The treenodes changed skeletons during the deletion, '
+                'please retry')
+    return skeleton_id, parents
+
+
+def _check_treenode_batch_deletable(cursor, project_id: int, skeleton_id: int,
+        parents: dict[int, int | None]) -> bool:
+    """Refuse to delete a batch of treenodes that holds its skeleton's root but
+    not the whole skeleton, that a remaining treenode hangs from, that has
+    connector links, or that a sampler uses. Returns whether the batch is the
+    whole skeleton."""
+    treenode_ids = list(parents)
+    has_root = None in parents.values()
+    if has_root and Treenode.objects.filter(project_id=project_id,
+            skeleton_id=skeleton_id).count() != len(treenode_ids):
+        raise BatchDeletePartialSkeleton('The batch holds the root of skeleton '
+                f'{skeleton_id} but not all of its treenodes')
+
+    cursor.execute("""
+        SELECT id
+        FROM treenode
+        WHERE project_id = %(project_id)s
+        AND parent_id = ANY(%(treenode_ids)s::bigint[])
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+    if any(child_id not in parents for child_id, in cursor.fetchall()):
+        raise BatchDeleteHasChildren('A treenode outside the batch has its '
+                'parent in the batch')
+
+    cursor.execute("""
+        SELECT EXISTS(
+            SELECT 1
+            FROM treenode_connector
+            WHERE project_id = %(project_id)s
+            AND treenode_id = ANY(%(treenode_ids)s::bigint[]))
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+    if cursor.fetchone()[0]:
+        raise BatchDeleteHasLinks('A treenode in the batch has connector links')
+
+    # As treenode/delete does, refuse treenodes that samplers use. Their
+    # deferred foreign keys would only fail the deletion at commit.
+    cursor.execute("""
+        SELECT EXISTS(
+            SELECT 1
+            FROM catmaid_samplerinterval
+            WHERE project_id = %(project_id)s
+            AND (start_node_id = ANY(%(treenode_ids)s::bigint[])
+                OR end_node_id = ANY(%(treenode_ids)s::bigint[])))
+        OR EXISTS(
+            SELECT 1
+            FROM catmaid_samplerdomain
+            WHERE project_id = %(project_id)s
+            AND start_node_id = ANY(%(treenode_ids)s::bigint[]))
+        OR EXISTS(
+            SELECT 1
+            FROM catmaid_samplerdomainend
+            WHERE end_node_id = ANY(%(treenode_ids)s::bigint[]))
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+    if cursor.fetchone()[0]:
+        raise ValueError("Can't delete the batch, a sampler interval or domain "
+                "uses at least one of its treenodes")
+
+    return has_root
+
 
 def _compact_detail_list(project_id, treenode_ids=None, label_ids=None,
         label_names=None, skeleton_ids=None):
