@@ -1,9 +1,9 @@
 """Place NeuroGlass review items on the project's treenodes by position, and label them (NGLASS-2386).
 
-Each review item is one or two points in project space (nm). A point is placed on the single
-treenode within the margin on every axis; the margin absorbs the rounding of locations CATMAID
-stores as 32-bit floats. Rows that cannot be placed are skipped with a reason. The found nodes get
-the review-item label in the same transaction, so no item can exist whose node lacks it.
+Each review item is one or two points in project space (nm). The coordinates are converted to
+the same 32-bit floats CATMAID uses to store treenode positions. A point matches when exactly one
+treenode has that stored position. The command reports skipped rows and labels the matched nodes
+in the same transaction as the lookup.
 """
 import gzip
 import json
@@ -19,36 +19,33 @@ BATCH = 1_000
 MAX_REPORTED = 100
 MERGE_ERROR, SPLIT_ERROR = "merge_error", "split_error"
 
-# The GiST index on treenode_edge narrows each point to the edges whose bounds meet its box; the
-# node's own location then decides. Two candidates are enough to call a position ambiguous.
-NODES_NEAR = """
+# Use the treenode_edge GiST index to narrow the search and then compare the node coordinates.
+# Two nodes at the same stored position are enough to report ambiguity.
+NODES_AT_POSITION = """
     SELECT p.idx, t.id, t.skeleton_id, t.parent_id
-    FROM unnest(%(idx)s::int[], %(x)s::float8[], %(y)s::float8[], %(z)s::float8[]) AS p(idx, x, y, z)
+    FROM unnest(%(idx)s::int[], %(x)s::real[], %(y)s::real[], %(z)s::real[]) AS p(idx, x, y, z)
     CROSS JOIN LATERAL (
         SELECT t.id, t.skeleton_id, t.parent_id
         FROM treenode_edge e
         JOIN treenode t ON t.id = e.id AND t.project_id = e.project_id
         WHERE e.project_id = %(project)s
-          AND e.edge &&& ST_MakeLine(
-              ST_MakePoint(p.x - %(margin)s::float8, p.y - %(margin)s::float8, p.z - %(margin)s::float8),
-              ST_MakePoint(p.x + %(margin)s::float8, p.y + %(margin)s::float8, p.z + %(margin)s::float8))
-          AND t.location_x BETWEEN p.x - %(margin)s::float8 AND p.x + %(margin)s::float8
-          AND t.location_y BETWEEN p.y - %(margin)s::float8 AND p.y + %(margin)s::float8
-          AND t.location_z BETWEEN p.z - %(margin)s::float8 AND p.z + %(margin)s::float8
-        ORDER BY t.id
+          AND e.edge &&& ST_MakePoint(p.x, p.y, p.z)
+          AND t.location_x = p.x
+          AND t.location_y = p.y
+          AND t.location_z = p.z
         LIMIT 2
     ) t
 """
 
 
-def nodes_near(project_id: int, positions: list[tuple[float, float, float]], margin: float):
-    """Up to two (treenode, skeleton, parent) of the project within `margin` of each position."""
+def nodes_at_positions(project_id: int, positions: list[tuple[float, float, float]]):
+    """Return up to two (treenode, skeleton, parent) matches at each stored position."""
     found = [[] for _ in positions]
     with connection.cursor() as cursor:
         for start in range(0, len(positions), BATCH):
             batch = positions[start:start + BATCH]
-            cursor.execute(NODES_NEAR, {
-                "project": project_id, "margin": margin, "idx": list(range(start, start + len(batch))),
+            cursor.execute(NODES_AT_POSITION, {
+                "project": project_id, "idx": list(range(start, start + len(batch))),
                 "x": [x for x, _, _ in batch], "y": [y for _, y, _ in batch], "z": [z for _, _, z in batch],
             })
             for index, treenode_id, skeleton_id, parent_id in cursor.fetchall():
@@ -73,9 +70,9 @@ def skip_reason(record: dict, nodes: list[list[tuple[int, int, int | None]]]) ->
 
 
 class Command(BaseCommand):
-    help = ("Find the treenode at every review-item point (positions in nm, one JSON row per line, gzipped) "
-            "and label the found nodes. Rows that cannot be placed are skipped and reported; when none can, "
-            "nothing is labelled and the command fails.")
+    help = ("Match review-item points to treenodes at CATMAID's stored precision (positions in nm, one JSON "
+            "row per line, gzipped) and label the matches. Rows that cannot be placed are skipped and "
+            "reported. If none can be placed, the command fails before labelling any nodes.")
 
     def add_arguments(self, parser):
         parser.add_argument("--project-id", type=int, required=True)
@@ -84,7 +81,6 @@ class Command(BaseCommand):
         parser.add_argument("--resolved", type=Path, required=True)
         parser.add_argument("--result", type=Path, required=True)
         parser.add_argument("--user-id", type=int, help="Owner of new label links; defaults to the first superuser")
-        parser.add_argument("--margin-nm", type=float, default=5.0)
 
     def handle(self, *args, **options):
         project_id, result_path = options["project_id"], options["result"]
@@ -97,7 +93,7 @@ class Command(BaseCommand):
 
         with transaction.atomic():
             positions = [(point["x"], point["y"], point["z"]) for record in records for point in record["points"]]
-            candidates = iter(nodes_near(project_id, positions, options["margin_nm"]))
+            candidates = iter(nodes_at_positions(project_id, positions))
             resolved, skipped = [], []
             for record in records:
                 nodes = [next(candidates) for _ in record["points"]]

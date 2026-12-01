@@ -25,11 +25,10 @@ def row(line, kind, *points):
 
 class ResolveReviewItemsCommandTests(TestCase):
     """NGLASS-2386 (planning page, phase 2 model): review items arrive as positions in nm, and the
-    import finds the treenode at each position inside the study's project, within a 5 nm margin on
-    every axis (CATMAID stores locations as 32-bit floats), then labels the found nodes in the same
-    transaction. Rows that cannot be placed are skipped with a reason; when none can, the step fails
-    and labels nothing. Fixture project 3: skeleton 1 is the chain 7 (root, 3590,3240,0) → 11
-    (3600,3250,9) → 13 (3600,3250,18) → 15 (3590,3250,27)."""
+    import matches each point to a unique stored float32 position in the study's project. It labels
+    the matched nodes in the same transaction. Rows that cannot be placed are skipped with a reason.
+    If no rows resolve, the command fails before writing labels. In fixture project 3, skeleton 1
+    is the chain 7 (root, 3590,3240,0) → 11 (3600,3250,9) → 13 (3600,3250,18) → 15 (3590,3250,27)."""
     fixtures = ["catmaid_testdata"]
 
     def setUp(self):
@@ -71,18 +70,31 @@ class ResolveReviewItemsCommandTests(TestCase):
                          "One row placed, none skipped")
         self.assertEqual({11}, self.labelled_ids(), "The anchor is protected before any item points to it")
 
-    def test_float32_storage_still_matches(self):
-        Treenode.objects.filter(pk=15).update(location_x=31453002)
-        self.resolve([row(2, "merge_error", point("a", 31453000.5, 3250.0, 27.0))])
-        self.assertEqual([[15]], self.anchors(),
-                         "A float32 location is off by up to a few nm at this scale; the 5 nm margin absorbs it")
+    def test_float32_match_wins_with_two_nearby_nodes(self):
+        Treenode.objects.filter(pk__in=[11, 13]).update(location_x=16_777_218, location_z=27)
+        Treenode.objects.filter(pk=15).update(location_x=16_777_216)
 
-    def test_two_nodes_within_margin_are_ambiguous(self):
-        self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 13.5)),
-                       row(3, "merge_error", point("a", 3600.0, 3250.0, 9.0))])
-        self.assertEqual([(2, "ambiguous_position")], self.skipped(),
-                         "Nodes 11 and 13 are both 4.5 nm away; picking one would be a guess")
-        self.assertEqual([[11]], self.anchors(), "The other row still resolves")
+        self.resolve([row(2, "merge_error", point("a", 16_777_217.0, 3250.0, 27.0))])
+
+        self.assertEqual([[15]], self.anchors())
+        self.assertEqual({15}, self.labelled_ids())
+
+    def test_nodes_at_same_stored_position_are_ambiguous(self):
+        Treenode.objects.filter(pk=13).update(location_z=9)
+
+        self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0, anchor=11)),
+                      row(3, "merge_error", point("a", 3590.0, 3250.0, 27.0))])
+
+        self.assertEqual([(2, "ambiguous_position")], self.skipped())
+        self.assertEqual([[15]], self.anchors())
+        self.assertEqual({15}, self.labelled_ids())
+
+    def test_nearby_node_at_different_position_is_skipped(self):
+        self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 10.0)),
+                      row(3, "merge_error", point("a", 3600.0, 3250.0, 9.0))])
+
+        self.assertEqual([(2, "no_node_at_position")], self.skipped())
+        self.assertEqual([[11]], self.anchors())
 
     def test_given_anchor_must_match(self):
         self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0, anchor=13)),
