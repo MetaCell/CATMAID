@@ -6,6 +6,48 @@ included in this changelog.
 
 ### Additions
 
+- `POST /{project_id}/treenodes/create-batch`:
+  Create 1 to 10,000 treenodes in one transaction: either every node is
+  created or none is. `nodes` is a JSON list of
+  `[x, y, z, parent_index, radius, confidence]` rows, where `parent_index` is
+  the index of an earlier row or -1. Radius and confidence are optional
+  trailing fields that default to 0.
+  Without `parent_id`, only the first row has parent index -1 and becomes the
+  root of a new skeleton. As with `treenode/create`, the skeleton models the
+  neuron `useneuron`, or else a new neuron, named after an optional
+  `neuron_name`. With `parent_id`, the rows with parent index -1 become
+  children of that treenode. This needs a `state` with the parent's edition
+  time (`{"parent": [parent_id, edition_time]}`, or `{"nocheck": true}`) and
+  permission to edit the parent's neuron. The response contains
+  `skeleton_id`, `neuron_id`, `created_neuron`, `treenode_ids` in request
+  order, `edition_time` and `parent_edition_time` (null for a new skeleton).
+  Access requires the project's Annotate role. A malformed request or a
+  state that differs from the database returns 400. Lock acquisition
+  timeouts return a retryable 409 with `meta.code: "edit_lock_timeout"`.
+
+- `POST /{project_id}/treenodes/delete-batch`:
+  Delete 1 to 10,000 treenodes of one skeleton in one transaction: either
+  every treenode is deleted or none is. `treenode_ids` lists the treenodes,
+  and `state` lists their edition times (`[[treenode_id, edition_time], ...]`,
+  or `{"nocheck": true}`). The batch is either a whole skeleton, which deletes
+  the skeleton and, if the neuron has no other skeleton, its neuron, or
+  treenodes that no remaining treenode hangs from. The response contains
+  `deleted_treenode_ids`, `skeleton_id`, `deleted_skeleton`, `deleted_neuron`,
+  and the remaining treenode the batch hung from as `parent_id` and
+  `parent_edition_time`, which are null for a whole skeleton or a batch that
+  hung from several treenodes. Access requires the project's Annotate role
+  and, as with `treenode/delete`, permission to edit the treenodes and their
+  neuron. Refusals delete nothing and return 409 with `meta.code`
+  `"batch_delete_has_children"` if a treenode outside the batch has its
+  parent in it, `"batch_delete_has_links"` if a treenode in the batch has
+  connector links, `"batch_delete_partial_skeleton"` if the batch holds the
+  skeleton's root but not all of its treenodes, and
+  `"task_skeleton_final_node"` if the batch is a whole skeleton whose neuron
+  is linked to a NeuroGlass task. A malformed request, a state that differs
+  from the database, or treenodes that a sampler uses return 400. Lock
+  acquisition timeouts return a retryable 409 with
+  `meta.code: "edit_lock_timeout"`.
+
 - `POST /{project_id}/skeletons/annotate-nearest`:
   Send an unused literal `annotation` name, one `coordinate` (`[x, y, z]`), and
   a positive `radius` in project nanometres. An optional
