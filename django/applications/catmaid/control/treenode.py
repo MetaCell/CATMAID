@@ -42,6 +42,11 @@ MAX_BATCH_NODES = 10000
 # default stack depth at a few thousand treenodes.
 STATE_CHECK_CHUNK_SIZE = 1000
 
+# The defaults of the optional trailing fields of a create-batch row, after
+# [x, y, z, parent_index]: radius and confidence. A new field goes at the end,
+# with a default, so that existing rows stay valid.
+BATCH_NODE_DEFAULTS = [0, 0]
+
 # The largest magnitude of a PostgreSQL real, the type of treenode coordinates
 # and radii.
 MAX_REAL = 3.4028234663852886e38
@@ -179,9 +184,10 @@ def create_treenodes_batch(request:HttpRequest, project_id=None) -> JsonResponse
     parameters:
       - name: nodes
         description: >
-          A JSON list of 1 to 10000 nodes, each [x, y, z, parent_index] or
-          [x, y, z, parent_index, radius, confidence]. A parent index is the
-          index of an earlier node, or -1. Radius and confidence default to 0.
+          A JSON list of 1 to 10000 nodes, each [x, y, z, parent_index,
+          radius, confidence]. Radius and confidence are optional trailing
+          fields that default to 0. A parent index is the index of an earlier
+          node, or -1.
         type: string
         required: true
         paramType: form
@@ -275,8 +281,8 @@ def create_treenodes_batch(request:HttpRequest, project_id=None) -> JsonResponse
 
 
 def _parse_treenode_batch(nodes_json) -> list[BatchNode]:
-    """Parse a JSON list of [x, y, z, parent_index] and
-    [x, y, z, parent_index, radius, confidence] rows."""
+    """Parse a JSON list of [x, y, z, parent_index, radius, confidence]
+    rows, whose trailing fields after parent_index are optional."""
     if not nodes_json:
         raise ValueError('The nodes parameter is required')
     try:
@@ -289,10 +295,11 @@ def _parse_treenode_batch(nodes_json) -> list[BatchNode]:
 
 
 def _parse_batch_node(index: int, row) -> BatchNode:
-    if not isinstance(row, list) or len(row) not in (4, 6):
-        raise ValueError(f'Node {index} is neither [x, y, z, parent_index] nor '
-                '[x, y, z, parent_index, radius, confidence]')
-    x, y, z, parent_index, radius, confidence = row if len(row) == 6 else row + [0, 0]
+    if not isinstance(row, list) or not 4 <= len(row) <= 4 + len(BATCH_NODE_DEFAULTS):
+        raise ValueError(f'Node {index} is not [x, y, z, parent_index, radius, '
+                'confidence], where radius and confidence are optional')
+    x, y, z, parent_index, radius, confidence = \
+            row + BATCH_NODE_DEFAULTS[len(row) - 4:]
     # The range check also refuses NaN and infinities.
     if any(type(value) not in (int, float) or not -MAX_REAL <= value <= MAX_REAL
             for value in (x, y, z, radius)):

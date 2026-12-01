@@ -8,9 +8,10 @@ included in this changelog.
 
 - `POST /{project_id}/treenodes/create-batch`:
   Create 1 to 10,000 treenodes in one transaction: either every node is
-  created or none is. `nodes` is a JSON list of `[x, y, z, parent_index]` or
+  created or none is. `nodes` is a JSON list of
   `[x, y, z, parent_index, radius, confidence]` rows, where `parent_index` is
-  the index of an earlier row or -1. Radius and confidence default to 0.
+  the index of an earlier row or -1. Radius and confidence are optional
+  trailing fields that default to 0.
   Without `parent_id`, only the first row has parent index -1 and becomes the
   root of a new skeleton. As with `treenode/create`, the skeleton models the
   neuron `useneuron`, or else a new neuron, named after an optional

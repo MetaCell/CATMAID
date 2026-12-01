@@ -205,6 +205,28 @@ class TreenodeBatchApiTests(CatmaidApiTestCase):
                 self.assertStatus(response, code=400)
                 self.assertEqual(before, self.counts())
 
+    def test_create_batch_fills_missing_trailing_fields(self):
+        self.fake_authentication()
+
+        response = self.create_batch([[0, 0, 0, -1], [1, 0, 0, 0, 2.5]])
+
+        self.assertStatus(response)
+        ids = response.json()['treenode_ids']
+        nodes = Treenode.objects.in_bulk(ids)
+        self.assertEqual([(0, 0), (2.5, 0)],
+                [(nodes[i].radius, nodes[i].confidence) for i in ids])
+
+    def test_create_batch_rejects_rows_of_the_wrong_length(self):
+        self.fake_authentication()
+        before = self.counts()
+
+        for row in ([1, 0, 0], [1, 0, 0, 0, 2.5, 4, 1]):
+            with self.subTest(row=row):
+                response = self.create_batch([[0, 0, 0, -1], row])
+
+                self.assertStatus(response, code=400)
+                self.assertEqual(before, self.counts())
+
     def test_create_batch_rejects_more_than_the_limit(self):
         self.fake_authentication()
         before = self.counts()
