@@ -291,8 +291,10 @@ urlpatterns += [
 # Treenode access
 urlpatterns += [
     re_path(r'^(?P<project_id>\d+)/treenode/create$', record_view("treenodes.create")(treenode.create_treenode)),
+    re_path(r'^(?P<project_id>\d+)/treenodes/create-batch$', record_view("treenodes.create_batch")(treenode.create_treenodes_batch)),
     re_path(r'^(?P<project_id>\d+)/treenode/insert$', record_view("treenodes.insert")(treenode.insert_treenode)),
     re_path(r'^(?P<project_id>\d+)/treenode/delete$', record_view("treenodes.remove")(treenode.delete_treenode)),
+    re_path(r'^(?P<project_id>\d+)/treenodes/delete-batch$', record_view("treenodes.remove_batch")(treenode.delete_treenodes_batch)),
     re_path(r'^(?P<project_id>\d+)/treenodes/compact-detail$', treenode.compact_detail_list),
     re_path(r'^(?P<project_id>\d+)/treenodes/(?P<treenode_id>\d+)/info$', treenode.treenode_info),
     re_path(r'^(?P<project_id>\d+)/treenodes/(?P<treenode_id>\d+)/compact-detail$', treenode.compact_detail),

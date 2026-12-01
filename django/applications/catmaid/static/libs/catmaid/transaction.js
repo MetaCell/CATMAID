@@ -25,6 +25,8 @@
     "treenodes.create": "Create treenode",
     "treenodes.insert": "Insert treenode",
     "treenodes.remove": "Remove treenode",
+    "treenodes.create_batch": "Create treenodes",
+    "treenodes.remove_batch": "Remove treenodes",
     "treenodes.update_confidence": "Update treenode confidence",
     "treenodes.update_parent": "Update treenode parent",
     "treenodes.update_radius": "Update treenode radius",

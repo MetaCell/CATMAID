@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 
 from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
 import itertools
+import json
 import math
 import networkx as nx
 import re
@@ -21,7 +24,7 @@ from catmaid.review_items import guard_review_item_nodes, review_items_confirmed
 from catmaid.models import UserRole, Treenode, ClassInstance, \
         TreenodeConnector, Location, SamplerInterval
 from catmaid.control.authentication import requires_user_role, \
-        can_edit_class_instance_or_fail, can_edit_or_fail
+        can_edit_class_instance_or_fail, can_edit_or_fail, can_edit_all_or_fail
 from catmaid.control.common import (get_relation_to_id_map,
         get_class_to_id_map, insert_into_log, _create_relation,
         get_request_bool, get_request_list)
@@ -30,6 +33,24 @@ from catmaid.control.node import _fetch_location, _fetch_locations
 from catmaid.control.link import create_connector_link
 from catmaid.neuroglass_tasks import protect_task_annotations_on_delete
 from catmaid.util import Point3D, is_collinear
+
+
+# The most treenodes one batch request can create or delete.
+MAX_BATCH_NODES = 10000
+
+# The most treenodes whose state one query checks. CATMAID's multinode state
+# check joins one query per treenode with INTERSECT, which exceeds PostgreSQL's
+# default stack depth at a few thousand treenodes.
+STATE_CHECK_CHUNK_SIZE = 1000
+
+# The defaults of the optional trailing fields of a create-batch row, after
+# [x, y, z, parent_index]: radius and confidence. A new field goes at the end,
+# with a default, so that existing rows stay valid.
+BATCH_NODE_DEFAULTS = [0, 0]
+
+# The largest magnitude of a PostgreSQL real, the type of treenode coordinates
+# and radii.
+MAX_REAL = 3.4028234663852886e38
 
 
 def can_edit_treenode_or_fail(user, project_id, treenode_id) -> bool:
@@ -131,6 +152,240 @@ def create_treenode(request:HttpRequest, project_id=None) -> JsonResponse:
         'parent_edition_time': new_treenode.parent_edition_time,
         'created_links': created_links
     })
+
+
+@dataclass(frozen=True)
+class BatchNode:
+    """A treenode to create in a batch. Its parent is the batch node at
+    parent_index, or for -1 the batch's parent treenode, if there is one."""
+    x: float
+    y: float
+    z: float
+    parent_index: int
+    radius: float
+    confidence: int
+
+
+@api_view(['POST'])
+@requires_user_role(UserRole.Annotate)
+@transaction.atomic
+def create_treenodes_batch(request:HttpRequest, project_id=None) -> JsonResponse:
+    """Create a batch of treenodes in one transaction, as a new skeleton or
+    under one existing treenode.
+
+    Either every node is created or none is. Without a parent ID, the first
+    node, and only it, has parent index -1 and becomes the root of a new
+    skeleton. Like treenode/create, the skeleton models the neuron passed as
+    useneuron, or else a new neuron. With a parent ID, every node with parent
+    index -1 becomes a child of that treenode. Appending needs the parent's
+    state and permission to edit its neuron. Returns the new treenode IDs in
+    request order. Lock acquisition timeouts return a retryable 409 with
+    meta.code "edit_lock_timeout".
+    ---
+    parameters:
+      - name: nodes
+        description: >
+          A JSON list of 1 to 10000 nodes, each [x, y, z, parent_index,
+          radius, confidence]. Radius and confidence are optional trailing
+          fields that default to 0. A parent index is the index of an earlier
+          node, or -1.
+        type: string
+        required: true
+        paramType: form
+      - name: parent_id
+        description: The treenode to append the batch under, or -1 for a new skeleton.
+        type: integer
+        required: false
+        defaultValue: -1
+        paramType: form
+      - name: useneuron
+        description: The neuron a new skeleton models, or -1 for a new neuron.
+        type: integer
+        required: false
+        defaultValue: -1
+        paramType: form
+      - name: neuron_name
+        description: The name of a new neuron, in which {n} counts up past existing names.
+        type: string
+        required: false
+        paramType: form
+      - name: state
+        description: >
+          Required with a parent ID: {"parent": [parent_id, edition_time]}, or
+          {"nocheck": true} to skip the check.
+        type: string
+        required: false
+        paramType: form
+    type:
+      skeleton_id:
+        type: integer
+        required: true
+      neuron_id:
+        type: integer
+        required: true
+      created_neuron:
+        type: boolean
+        description: Whether a new neuron was created.
+        required: true
+      treenode_ids:
+        type: array
+        items:
+          type: integer
+        description: The new treenode IDs, in request order.
+        required: true
+      edition_time:
+        type: string
+        description: The edition time of the new treenodes.
+        required: true
+      parent_edition_time:
+        type: string
+        description: The parent's edition time, or null for a new skeleton.
+        required: true
+    """
+    project_id = int(project_id)
+    nodes = _parse_treenode_batch(request.POST.get('nodes'))
+    parent_id = int(request.POST.get('parent_id', -1))
+    cursor = connection.cursor()
+
+    if parent_id == -1:
+        if any(node.parent_index == -1 for node in nodes[1:]):
+            raise ValueError('A new skeleton has one root: only the first node '
+                    'can have parent index -1')
+        skeleton, neuron_id, created_neuron = _create_skeleton_and_neuron(
+                request.user, project_id, int(request.POST.get('useneuron', -1)),
+                request.POST.get('neuron_name'))
+        skeleton_id = skeleton.id
+        parent_edition_time = None
+    else:
+        skeleton_id, neuron_id, parent_edition_time = _lock_batch_parent(
+                request.user, project_id, parent_id, request.POST.get('state'),
+                cursor)
+        created_neuron = False
+
+    treenode_ids, edition_time = _insert_treenode_batch(cursor, project_id,
+            request.user.id, skeleton_id, parent_id, nodes)
+
+    if created_neuron:
+        root = nodes[0]
+        insert_into_log(project_id, request.user.id, 'create_neuron',
+                (root.x, root.y, root.z),
+                f'Create neuron {neuron_id} and skeleton {skeleton_id}')
+
+    return JsonResponse({
+        'skeleton_id': skeleton_id,
+        'neuron_id': neuron_id,
+        'created_neuron': created_neuron,
+        'treenode_ids': treenode_ids,
+        'edition_time': edition_time,
+        'parent_edition_time': parent_edition_time,
+    })
+
+
+def _parse_treenode_batch(nodes_json) -> list[BatchNode]:
+    """Parse a JSON list of [x, y, z, parent_index, radius, confidence]
+    rows, whose trailing fields after parent_index are optional."""
+    if not nodes_json:
+        raise ValueError('The nodes parameter is required')
+    try:
+        rows = json.loads(nodes_json)
+    except json.JSONDecodeError as error:
+        raise ValueError(f'The nodes parameter is not valid JSON: {error}') from error
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_BATCH_NODES:
+        raise ValueError(f'Expected a list of 1 to {MAX_BATCH_NODES} nodes')
+    return [_parse_batch_node(index, row) for index, row in enumerate(rows)]
+
+
+def _parse_batch_node(index: int, row) -> BatchNode:
+    if not isinstance(row, list) or not 4 <= len(row) <= 4 + len(BATCH_NODE_DEFAULTS):
+        raise ValueError(f'Node {index} is not [x, y, z, parent_index, radius, '
+                'confidence], where radius and confidence are optional')
+    x, y, z, parent_index, radius, confidence = \
+            row + BATCH_NODE_DEFAULTS[len(row) - 4:]
+    # The range check also refuses NaN and infinities.
+    if any(type(value) not in (int, float) or not -MAX_REAL <= value <= MAX_REAL
+            for value in (x, y, z, radius)):
+        raise ValueError(f'Node {index} needs finite coordinates and radius')
+    if type(parent_index) is not int or not -1 <= parent_index < index:
+        raise ValueError(f'Node {index} needs parent index -1 or the index of '
+                'an earlier node')
+    if type(confidence) is not int or not 0 <= confidence <= 5:
+        raise ValueError(f'Node {index} needs a confidence from 0 to 5')
+    return BatchNode(float(x), float(y), float(z), parent_index, float(radius),
+            confidence)
+
+
+def _lock_batch_parent(user, project_id: int, parent_id: int, parent_state,
+        cursor) -> tuple[int, int, datetime]:
+    """Lock the parent of a batch, after its skeleton's topology, and check its
+    state and the user's permission to edit its neuron. Returns the skeleton
+    ID, the neuron ID and the parent's edition time."""
+    skeleton_id = Treenode.objects.filter(id=parent_id, project_id=project_id) \
+            .values_list('skeleton_id', flat=True).first()
+    if skeleton_id is None:
+        raise ValueError(f'Parent treenode {parent_id} does not exist')
+    # Reroot, split, join and deletion lock a skeleton's topology before its
+    # treenodes. Take the locks in the same order.
+    lock_skeleton_topology(project_id, [skeleton_id])
+    with skeleton_edit_lock_timeout(cursor):
+        state.validate_state(parent_id, parent_state, parent_edittime=True,
+                lock=True, cursor=cursor)
+
+    parent = _treenode_info(project_id, parent_id)
+    if parent['skeleton_id'] != skeleton_id:
+        raise ValueError('The parent treenode changed skeletons during the '
+                'batch, please retry')
+    can_edit_class_instance_or_fail(user, parent['neuron_id'], 'neuron')
+    parent_edition_time = Treenode.objects.values_list('edition_time',
+            flat=True).get(pk=parent_id)
+    return skeleton_id, parent['neuron_id'], parent_edition_time
+
+
+def _insert_treenode_batch(cursor, project_id: int, user_id: int,
+        skeleton_id: int, parent_id: int,
+        nodes: list[BatchNode]) -> tuple[list[int], datetime]:
+    """Insert the nodes of a batch with one statement, so that the statement
+    trigger that updates the skeleton summary and the edges runs once and
+    finds every parent. Returns the new treenode IDs in request order and
+    their edition time."""
+    # Take the IDs first, so that every row can name its parent.
+    cursor.execute("""
+        SELECT nextval('location_id_seq') FROM generate_series(1, %s)
+    """, (len(nodes),))
+    treenode_ids = sorted(row[0] for row in cursor.fetchall())
+    root_parent_id = None if parent_id == -1 else parent_id
+    parent_ids = [root_parent_id if node.parent_index == -1
+            else treenode_ids[node.parent_index] for node in nodes]
+
+    # Communicate the editor to the trigger that updates the skeleton summary.
+    cursor.execute("SET LOCAL catmaid.user_id=%(user_id)s", {
+        'user_id': user_id,
+    })
+    cursor.execute("""
+        INSERT INTO treenode (id, project_id, user_id, editor_id, skeleton_id,
+            parent_id, location_x, location_y, location_z, radius, confidence)
+        SELECT node.id, %(project_id)s, %(user_id)s, %(user_id)s,
+            %(skeleton_id)s, node.parent_id, node.x, node.y, node.z,
+            node.radius, node.confidence
+        FROM UNNEST(%(ids)s::bigint[], %(parent_ids)s::bigint[],
+            %(xs)s::real[], %(ys)s::real[], %(zs)s::real[], %(radii)s::real[],
+            %(confidences)s::smallint[])
+            AS node(id, parent_id, x, y, z, radius, confidence)
+        RETURNING edition_time
+    """, {
+        'project_id': project_id,
+        'user_id': user_id,
+        'skeleton_id': skeleton_id,
+        'ids': treenode_ids,
+        'parent_ids': parent_ids,
+        'xs': [node.x for node in nodes],
+        'ys': [node.y for node in nodes],
+        'zs': [node.z for node in nodes],
+        'radii': [node.radius for node in nodes],
+        'confidences': [node.confidence for node in nodes],
+    })
+    # Every row gets the same edition time: the transaction's start.
+    return treenode_ids, cursor.fetchone()[0]
+
 
 @requires_user_role(UserRole.Annotate)
 def insert_treenode(request:HttpRequest, project_id=None) -> JsonResponse:
@@ -265,9 +520,6 @@ class NewTreenode(object):
 def _create_treenode(project_id, creator, editor, x, y, z, radius, confidence,
                      neuron_id, parent_id, creation_time=None, neuron_name=None) -> NewTreenode:
 
-    relation_map = get_relation_to_id_map(project_id)
-    class_map = get_class_to_id_map(project_id)
-
     def insert_new_treenode(parent_id=None, skeleton_id=None):
         """ If the parent_id is not None and the skeleton_id of the parent does
         not match with the skeleton.id, then the database will throw an error
@@ -293,10 +545,6 @@ def _create_treenode(project_id, creator, editor, x, y, z, radius, confidence,
         new_treenode.save()
         return new_treenode
 
-    def relate_neuron_to_skeleton(neuron, skeleton):
-        return _create_relation(creator, project_id,
-                                relation_map['model_of'], skeleton, neuron)
-
     response_on_error = ''
     try:
         if -1 != int(parent_id):  # A root node and parent node exist
@@ -317,6 +565,7 @@ def _create_treenode(project_id, creator, editor, x, y, z, radius, confidence,
 
             # Raise an Exception if the user doesn't have permission to edit
             # the neuron the skeleton of the treenode is modeling.
+            relation_map = get_relation_to_id_map(project_id)
             can_edit_skeleton_or_fail(editor, project_id, parent_skeleton_id,
                                       relation_map['model_of'])
 
@@ -327,108 +576,117 @@ def _create_treenode(project_id, creator, editor, x, y, z, radius, confidence,
                                parent_skeleton_id, parent_edition_time)
         else:
             # No parent node: We must create a new root node, which needs a
-            # skeleton and a neuron to belong to.
-            response_on_error = 'Could not insert new treenode instance!'
+            # skeleton and a neuron to belong to. Callers creating a root pass
+            # the acting user as both creator and editor.
+            response_on_error = 'Could not create a skeleton and neuron for ' \
+                                'the new treenode!'
+            new_skeleton, neuron_id, created_neuron = _create_skeleton_and_neuron(
+                    editor, project_id, neuron_id, neuron_name)
 
-            new_skeleton = ClassInstance()
-            new_skeleton.user = creator
-            new_skeleton.project_id = project_id
-            new_skeleton.class_column_id = class_map['skeleton']
-            new_skeleton.name = 'skeleton'
-            new_skeleton.save()
-            new_skeleton.name = 'skeleton %d' % new_skeleton.id
-            new_skeleton.save()
+            response_on_error = 'Failed to insert instance of treenode.'
+            new_treenode = insert_new_treenode(None, new_skeleton.id)
 
-            if -1 != neuron_id:
-                # Check that the neuron to use exists
-                if 0 == ClassInstance.objects.filter(pk=neuron_id).count():
-                    neuron_id = -1
-
-            if -1 != neuron_id:
-                # Raise an Exception if the user doesn't have permission to
-                # edit the existing neuron.
-                can_edit_class_instance_or_fail(editor, neuron_id, 'neuron')
-
-                # A neuron already exists, so we use it
-                response_on_error = 'Could not relate the neuron model to ' \
-                                    'the new skeleton!'
-                relate_neuron_to_skeleton(neuron_id, new_skeleton.id)
-
-                response_on_error = 'Could not insert new treenode!'
-                new_treenode = insert_new_treenode(None, new_skeleton.id)
-
-                return NewTreenode(new_treenode.id, new_treenode.edition_time,
-                                   new_skeleton.id, None)
-            else:
-                # A neuron does not exist, therefore we put the new skeleton
-                # into a new neuron.
-                response_on_error = 'Failed to insert new instance of a neuron.'
-                new_neuron = ClassInstance()
-                new_neuron.user = creator
-                new_neuron.project_id = project_id
-                new_neuron.class_column_id = class_map['neuron']
-                if neuron_name:
-                    # Create a regular expression to find allowed patterns. The
-                    # first group is the whole {nX} part, while the second group
-                    # is X only.
-                    counting_pattern = re.compile(r"(\{n(\d+)\})")
-                    # Look for patterns, replace all {n} with {n1} to normalize.
-                    neuron_name = neuron_name.replace("{n}", "{n1}")
-
-                    if counting_pattern.search(neuron_name):
-                        # Find starting values for each substitution.
-                        counts = [int(m.groups()[1]) for m in counting_pattern.finditer(neuron_name)]
-                        # Find existing matching neurons in database.
-                        name_match = counting_pattern.sub(r"(\d+)", neuron_name)
-                        name_pattern = re.compile(name_match)
-                        matching_neurons = ClassInstance.objects.filter(
-                                project_id=project_id,
-                                class_column_id=class_map['neuron'],
-                                name__regex=name_match).order_by('name')
-
-                        # Increment substitution values based on existing neurons.
-                        for n in matching_neurons:
-                            for i, (count, g) in enumerate(zip(counts, name_pattern.search(n.name).groups())): # type: ignore
-                                if count == int(g):
-                                    counts[i] = count + 1
-
-                        # Substitute values.
-                        count_ind = 0
-                        m = counting_pattern.search(neuron_name)
-                        while m:
-                            neuron_name = m.string[:m.start()] + str(counts[count_ind]) + m.string[m.end():]
-                            count_ind = count_ind + 1
-                            m = counting_pattern.search(neuron_name)
-
-                    new_neuron.name = neuron_name
-                else:
-                    new_neuron.name = 'neuron'
-                    new_neuron.save()
-                    new_neuron.name = 'neuron %d' % new_neuron.id
-
-                new_neuron.save()
-
-                response_on_error = 'Could not relate the neuron model to ' \
-                                    'the new skeleton!'
-                relate_neuron_to_skeleton(new_neuron.id, new_skeleton.id)
-
-                response_on_error = 'Failed to insert instance of treenode.'
-                new_treenode = insert_new_treenode(None, new_skeleton.id)
-
+            if created_neuron:
                 response_on_error = 'Failed to write to logs.'
                 new_location = (new_treenode.location_x, new_treenode.location_y,
                                 new_treenode.location_z)
                 insert_into_log(project_id, creator.id, 'create_neuron',
                                 new_location, 'Create neuron %d and skeleton '
-                                '%d' % (new_neuron.id, new_skeleton.id))
+                                '%d' % (neuron_id, new_skeleton.id))
 
-                return NewTreenode(new_treenode.id, new_treenode.edition_time,
-                                   new_skeleton.id, None)
+            return NewTreenode(new_treenode.id, new_treenode.edition_time,
+                               new_skeleton.id, None)
 
     except Exception as e:
         import traceback
         raise ValueError("%s: %s %s" % (response_on_error, str(e),
                                        str(traceback.format_exc())))
+
+
+def _create_skeleton_and_neuron(user, project_id, useneuron: int,
+        neuron_name: str | None) -> tuple[ClassInstance, int, bool]:
+    """Create a skeleton that models the neuron <useneuron>, or a new neuron if
+    <useneuron> is -1 or doesn't exist. A new neuron is named <neuron_name>,
+    whose {nX} patterns count up past existing neurons, or 'neuron <id>'.
+    Returns the skeleton, the neuron ID and whether the neuron is new.
+    """
+    relation_map = get_relation_to_id_map(project_id, ('model_of',))
+    class_map = get_class_to_id_map(project_id, ('skeleton', 'neuron'))
+
+    new_skeleton = ClassInstance()
+    new_skeleton.user = user
+    new_skeleton.project_id = project_id
+    new_skeleton.class_column_id = class_map['skeleton']
+    new_skeleton.name = 'skeleton'
+    new_skeleton.save()
+    new_skeleton.name = 'skeleton %d' % new_skeleton.id
+    new_skeleton.save()
+
+    if -1 != useneuron:
+        # Check that the neuron to use exists
+        if 0 == ClassInstance.objects.filter(pk=useneuron).count():
+            useneuron = -1
+
+    if -1 != useneuron:
+        # Raise an Exception if the user doesn't have permission to
+        # edit the existing neuron.
+        can_edit_class_instance_or_fail(user, useneuron, 'neuron')
+
+        # A neuron already exists, so we use it
+        _create_relation(user, project_id, relation_map['model_of'],
+                new_skeleton.id, useneuron)
+        return new_skeleton, useneuron, False
+
+    # A neuron does not exist, therefore we put the new skeleton
+    # into a new neuron.
+    new_neuron = ClassInstance()
+    new_neuron.user = user
+    new_neuron.project_id = project_id
+    new_neuron.class_column_id = class_map['neuron']
+    if neuron_name:
+        # Create a regular expression to find allowed patterns. The
+        # first group is the whole {nX} part, while the second group
+        # is X only.
+        counting_pattern = re.compile(r"(\{n(\d+)\})")
+        # Look for patterns, replace all {n} with {n1} to normalize.
+        neuron_name = neuron_name.replace("{n}", "{n1}")
+
+        if counting_pattern.search(neuron_name):
+            # Find starting values for each substitution.
+            counts = [int(m.groups()[1]) for m in counting_pattern.finditer(neuron_name)]
+            # Find existing matching neurons in database.
+            name_match = counting_pattern.sub(r"(\d+)", neuron_name)
+            name_pattern = re.compile(name_match)
+            matching_neurons = ClassInstance.objects.filter(
+                    project_id=project_id,
+                    class_column_id=class_map['neuron'],
+                    name__regex=name_match).order_by('name')
+
+            # Increment substitution values based on existing neurons.
+            for n in matching_neurons:
+                for i, (count, g) in enumerate(zip(counts, name_pattern.search(n.name).groups())): # type: ignore
+                    if count == int(g):
+                        counts[i] = count + 1
+
+            # Substitute values.
+            count_ind = 0
+            m = counting_pattern.search(neuron_name)
+            while m:
+                neuron_name = m.string[:m.start()] + str(counts[count_ind]) + m.string[m.end():]
+                count_ind = count_ind + 1
+                m = counting_pattern.search(neuron_name)
+
+        new_neuron.name = neuron_name
+    else:
+        new_neuron.name = 'neuron'
+        new_neuron.save()
+        new_neuron.name = 'neuron %d' % new_neuron.id
+
+    new_neuron.save()
+
+    _create_relation(user, project_id, relation_map['model_of'],
+            new_skeleton.id, new_neuron.id)
+    return new_skeleton, new_neuron.id, True
 
 
 @requires_user_role(UserRole.Annotate)
@@ -790,6 +1048,310 @@ def delete_treenode(request:HttpRequest, project_id=None) -> JsonResponse:
         raise
     except Exception as e:
         raise ValueError(response_on_error + ': ' + str(e))
+
+
+class BatchDeleteHasChildren(ClientError):
+    """A treenode outside a batch to delete has its parent in the batch."""
+    status_code = 409
+    meta = {"code": "batch_delete_has_children"}
+
+
+class BatchDeleteHasLinks(ClientError):
+    """A treenode in a batch to delete has connector links."""
+    status_code = 409
+    meta = {"code": "batch_delete_has_links"}
+
+
+class BatchDeletePartialSkeleton(ClientError):
+    """A batch to delete holds its skeleton's root but not all its treenodes."""
+    status_code = 409
+    meta = {"code": "batch_delete_partial_skeleton"}
+
+
+@api_view(['POST'])
+@requires_user_role(UserRole.Annotate)
+@transaction.atomic
+def delete_treenodes_batch(request:HttpRequest, project_id=None) -> JsonResponse:
+    """Delete a batch of treenodes of one skeleton in one transaction.
+
+    Either every treenode is deleted or none is. The batch is either a whole
+    skeleton or treenodes that no remaining treenode hangs from. Deleting a
+    whole skeleton also deletes its neuron if the neuron has no other skeleton.
+    Refusals delete nothing and return 409 with meta.code
+    "batch_delete_has_children" if a treenode outside the batch has its parent
+    in it, "batch_delete_has_links" if a treenode in the batch has connector
+    links, "batch_delete_partial_skeleton" if the batch holds the skeleton's
+    root but not all of its treenodes, and "task_skeleton_final_node" if the
+    batch is a whole skeleton whose neuron is linked to a NeuroGlass task. Lock
+    acquisition timeouts return a retryable 409 with meta.code
+    "edit_lock_timeout". As with treenode/delete, the user needs permission to
+    edit the treenodes and their neuron, and treenodes that a sampler uses
+    cannot be deleted.
+    ---
+    parameters:
+      - name: treenode_ids
+        description: The 1 to 10000 treenodes to delete, all of one skeleton.
+        type: array
+        items:
+          type: integer
+        required: true
+        paramType: form
+      - name: state
+        description: >
+          The edition time of every treenode in the batch,
+          [[treenode_id, edition_time], ...], or {"nocheck": true} to skip the
+          check.
+        type: string
+        required: true
+        paramType: form
+    type:
+      deleted_treenode_ids:
+        type: array
+        items:
+          type: integer
+        description: The deleted treenode IDs, in request order.
+        required: true
+      skeleton_id:
+        type: integer
+        required: true
+      deleted_skeleton:
+        type: boolean
+        description: Whether the batch was the whole skeleton, which is deleted.
+        required: true
+      deleted_neuron:
+        type: boolean
+        description: Whether the skeleton's neuron was deleted with it.
+        required: true
+      parent_id:
+        type: integer
+        description: >
+          The remaining treenode the batch hung from, or null for a whole
+          skeleton or a batch that hung from several treenodes.
+        required: true
+      parent_edition_time:
+        type: string
+        description: The edition time of that treenode, or null.
+        required: true
+    """
+    project_id = int(project_id)
+    treenode_ids = get_request_list(request.POST, 'treenode_ids', map_fn=int)
+    if not treenode_ids or len(treenode_ids) > MAX_BATCH_NODES:
+        raise ValueError(f'Expected 1 to {MAX_BATCH_NODES} treenode IDs')
+    if len(set(treenode_ids)) != len(treenode_ids):
+        raise ValueError('The treenode IDs must be unique')
+    cursor = connection.cursor()
+
+    skeleton_id, parents = _lock_treenode_batch(project_id, treenode_ids,
+            request.POST.get('state'), cursor)
+    can_edit_all_or_fail(request.user, treenode_ids, 'treenode')
+    # As treenode/delete does, also require permission to edit the neuron,
+    # which another user may have locked.
+    can_edit_treenode_or_fail(request.user, project_id, treenode_ids[0])
+    deletes_skeleton = _check_treenode_batch_deletable(cursor, project_id,
+            skeleton_id, parents)
+
+    if deletes_skeleton:
+        # As treenode/delete does for a skeleton's last treenode, take the
+        # neuron row lock that task annotation writers take, and keep
+        # skeletons that are linked to a task.
+        with skeleton_edit_lock_timeout(cursor):
+            neuron = ClassInstance.objects.select_for_update(of=('self',)).get(
+                project_id=project_id,
+                cici_via_b__relation__relation_name='model_of',
+                cici_via_b__class_instance_a_id=skeleton_id,
+            )
+        protect_task_annotations_on_delete(project_id, neuron.id)
+        root_id = next(node for node, parent in parents.items() if parent is None)
+        root_location = Treenode.objects.values_list('location_x', 'location_y',
+                'location_z').get(pk=root_id)
+        parent_id = None
+    else:
+        # The remaining treenode the batch hung from, unless it hung from
+        # several.
+        hung_from = {parent for parent in parents.values() if parent not in parents}
+        parent_id = hung_from.pop() if len(hung_from) == 1 else None
+    parent_edition_time = None
+    if parent_id is not None:
+        parent_edition_time = Treenode.objects.values_list('edition_time',
+                flat=True).get(pk=parent_id)
+
+    # Communicate the editor to the trigger that updates the skeleton summary.
+    # One statement deletes the batch, so that the statement trigger updates
+    # the summary and the edges once.
+    cursor.execute("SET LOCAL catmaid.user_id=%(user_id)s", {
+        'user_id': request.user.id,
+    })
+    cursor.execute("""
+        DELETE FROM treenode
+        WHERE project_id = %(project_id)s
+        AND id = ANY(%(treenode_ids)s::bigint[])
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+
+    deleted_neuron = False
+    if deletes_skeleton:
+        # Its treenodes are gone, so this deletes the skeleton, its model link
+        # and its summary.
+        ClassInstance.objects.filter(pk=skeleton_id).delete()
+        deleted_neuron = _delete_if_empty(neuron.id)
+        if deleted_neuron:
+            insert_into_log(project_id, request.user.id, 'remove_neuron',
+                    root_location,
+                    f'Deleted neuron {neuron.id} and skeleton(s) {skeleton_id}.')
+
+    return JsonResponse({
+        'deleted_treenode_ids': treenode_ids,
+        'skeleton_id': skeleton_id,
+        'deleted_skeleton': deletes_skeleton,
+        'deleted_neuron': deleted_neuron,
+        'parent_id': parent_id,
+        'parent_edition_time': parent_edition_time,
+    })
+
+
+def _treenode_batch_parents(cursor, project_id: int,
+        treenode_ids: list[int]) -> tuple[int, dict[int, int | None]]:
+    """Return the skeleton of a batch of treenodes and the parent ID of each.
+    Every treenode must exist, and all must belong to one skeleton."""
+    cursor.execute("""
+        SELECT id, parent_id, skeleton_id
+        FROM treenode
+        WHERE project_id = %(project_id)s
+        AND id = ANY(%(treenode_ids)s::bigint[])
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+    rows = cursor.fetchall()
+    if len(rows) != len(treenode_ids):
+        raise ValueError('Some of the treenodes do not exist')
+    skeleton_ids = {skeleton_id for _, _, skeleton_id in rows}
+    if len(skeleton_ids) != 1:
+        raise ValueError('The treenodes must all belong to one skeleton')
+    return skeleton_ids.pop(), {treenode_id: parent_id
+            for treenode_id, parent_id, _ in rows}
+
+
+def _lock_treenode_batch(project_id: int, treenode_ids: list[int], batch_state,
+        cursor) -> tuple[int, dict[int, int | None]]:
+    """Lock a batch of treenodes, after their skeleton's topology, and check
+    their state. Returns the skeleton ID and the parent ID of each treenode,
+    read under the locks."""
+    state_chunks = _treenode_batch_state_chunks(treenode_ids, batch_state)
+    skeleton_id, _ = _treenode_batch_parents(cursor, project_id, treenode_ids)
+    # Reroot, split, join and deletion lock a skeleton's topology before its
+    # treenodes. Take the locks in the same order.
+    lock_skeleton_topology(project_id, [skeleton_id])
+    with skeleton_edit_lock_timeout(cursor):
+        for chunk_ids, chunk_state in state_chunks:
+            # Lock before checking, so that no edit lands between the check
+            # and the lock. Moving a treenode doesn't lock the topology.
+            state.lock_nodes(chunk_ids, cursor)
+            state.validate_state(chunk_ids, chunk_state, multinode=True,
+                    lock=False, cursor=cursor)
+
+    locked_skeleton_id, parents = _treenode_batch_parents(cursor, project_id,
+            treenode_ids)
+    if locked_skeleton_id != skeleton_id:
+        raise ValueError('The treenodes changed skeletons during the deletion, '
+                'please retry')
+    return skeleton_id, parents
+
+
+def _treenode_batch_state_chunks(treenode_ids: list[int],
+        batch_state) -> list[tuple[list[int], Any]]:
+    """Split the multinode state of a batch of treenodes into chunks of at most
+    STATE_CHECK_CHUNK_SIZE ascending treenode IDs, each with exactly the
+    entries of its treenodes. Checking and locking the chunks in this order
+    keeps one lock order. Any other state, such as {"nocheck": true}, stays
+    whole and unparsed, for one check as before."""
+    parsed_state = state.parse_state(batch_state)
+    if not isinstance(parsed_state, list):
+        return [(treenode_ids, batch_state)]
+
+    ordered_ids = sorted(treenode_ids)
+    chunks = [ordered_ids[start:start + STATE_CHECK_CHUNK_SIZE]
+            for start in range(0, len(ordered_ids), STATE_CHECK_CHUNK_SIZE)]
+    chunk_of = {treenode_id: index
+            for index, chunk in enumerate(chunks) for treenode_id in chunk}
+    chunk_states: list[list] = [[] for _ in chunks]
+    for entry in parsed_state:
+        # One check of the whole state would refuse this entry too.
+        if entry[0] not in chunk_of:
+            raise ValueError(f"Couldn't find node in state: {entry[0]}")
+        chunk_states[chunk_of[entry[0]]].append(entry)
+    return list(zip(chunks, chunk_states))
+
+
+def _check_treenode_batch_deletable(cursor, project_id: int, skeleton_id: int,
+        parents: dict[int, int | None]) -> bool:
+    """Refuse to delete a batch of treenodes that holds its skeleton's root but
+    not the whole skeleton, that a remaining treenode hangs from, that has
+    connector links, or that a sampler uses. Returns whether the batch is the
+    whole skeleton."""
+    treenode_ids = list(parents)
+    has_root = None in parents.values()
+    if has_root and Treenode.objects.filter(project_id=project_id,
+            skeleton_id=skeleton_id).count() != len(treenode_ids):
+        raise BatchDeletePartialSkeleton('The batch holds the root of skeleton '
+                f'{skeleton_id} but not all of its treenodes')
+
+    cursor.execute("""
+        SELECT id
+        FROM treenode
+        WHERE project_id = %(project_id)s
+        AND parent_id = ANY(%(treenode_ids)s::bigint[])
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+    if any(child_id not in parents for child_id, in cursor.fetchall()):
+        raise BatchDeleteHasChildren('A treenode outside the batch has its '
+                'parent in the batch')
+
+    cursor.execute("""
+        SELECT EXISTS(
+            SELECT 1
+            FROM treenode_connector
+            WHERE project_id = %(project_id)s
+            AND treenode_id = ANY(%(treenode_ids)s::bigint[]))
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+    if cursor.fetchone()[0]:
+        raise BatchDeleteHasLinks('A treenode in the batch has connector links')
+
+    # As treenode/delete does, refuse treenodes that samplers use. Their
+    # deferred foreign keys would only fail the deletion at commit.
+    cursor.execute("""
+        SELECT EXISTS(
+            SELECT 1
+            FROM catmaid_samplerinterval
+            WHERE project_id = %(project_id)s
+            AND (start_node_id = ANY(%(treenode_ids)s::bigint[])
+                OR end_node_id = ANY(%(treenode_ids)s::bigint[])))
+        OR EXISTS(
+            SELECT 1
+            FROM catmaid_samplerdomain
+            WHERE project_id = %(project_id)s
+            AND start_node_id = ANY(%(treenode_ids)s::bigint[]))
+        OR EXISTS(
+            SELECT 1
+            FROM catmaid_samplerdomainend
+            WHERE end_node_id = ANY(%(treenode_ids)s::bigint[]))
+    """, {
+        'project_id': project_id,
+        'treenode_ids': treenode_ids,
+    })
+    if cursor.fetchone()[0]:
+        raise ValueError("Can't delete the batch, a sampler interval or domain "
+                "uses at least one of its treenodes")
+
+    return has_root
+
 
 def _compact_detail_list(project_id, treenode_ids=None, label_ids=None,
         label_names=None, skeleton_ids=None):

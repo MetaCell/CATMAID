@@ -426,6 +426,8 @@ location_queries.update({
     'treenodes.create': QueryRef(location_queries, "nodes.update_location"),
     'treenodes.insert': QueryRef(location_queries, "nodes.update_location"),
     'treenodes.remove': QueryRef(location_queries, "connectors.remove"),
+    'treenodes.create_batch': QueryRef(location_queries, "nodes.update_location"),
+    'treenodes.remove_batch': QueryRef(location_queries, "connectors.remove"),
     'treenodes.update_confidence': QueryRef(location_queries, "nodes.update_location"),
     'treenodes.update_parent': QueryRef(location_queries, "nodes.update_location"),
     'treenodes.update_radius': QueryRef(location_queries, "nodes.update_location"),
@@ -561,6 +563,8 @@ skeleton_queries.update({
         FROM treenode__history t
         WHERE t.exec_transaction_id = %s
     """),
+    'treenodes.create_batch': QueryRef(skeleton_queries, "nodes.update_location"),
+    'treenodes.remove_batch': QueryRef(skeleton_queries, "treenodes.remove"),
     'treenodes.update_confidence': QueryRef(skeleton_queries, "nodes.update_location"),
     'treenodes.update_parent': QueryRef(skeleton_queries, "nodes.update_location"),
     'treenodes.update_radius': QueryRef(skeleton_queries, "nodes.update_location"),
