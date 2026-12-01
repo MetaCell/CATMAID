@@ -1232,8 +1232,11 @@ def _lock_treenode_batch(project_id: int, treenode_ids: list[int], batch_state,
     lock_skeleton_topology(project_id, [skeleton_id])
     with skeleton_edit_lock_timeout(cursor):
         for chunk_ids, chunk_state in state_chunks:
+            # Lock before checking, so that no edit lands between the check
+            # and the lock. Moving a treenode doesn't lock the topology.
+            state.lock_nodes(chunk_ids, cursor)
             state.validate_state(chunk_ids, chunk_state, multinode=True,
-                    lock=True, cursor=cursor)
+                    lock=False, cursor=cursor)
 
     locked_skeleton_id, parents = _treenode_batch_parents(cursor, project_id,
             treenode_ids)

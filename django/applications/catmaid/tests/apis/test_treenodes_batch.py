@@ -11,7 +11,8 @@ from catmaid.control.common import get_class_to_id_map
 from catmaid.models import (ClassInstance, ClassInstanceClassInstance, Log,
         Sampler, SamplerDomain, SamplerDomainType, SamplerState,
         SkeletonSummary, Treenode, TreenodeConnector, User)
-from catmaid.state import make_nocheck_state, validate_state
+from catmaid.state import (check_state, lock_nodes, make_nocheck_state,
+        validate_state)
 
 from .common import CatmaidApiTestCase
 
@@ -393,6 +394,23 @@ class TreenodeBatchApiTests(CatmaidApiTestCase):
         # the moved treenode.
         self.assertEqual([SKELETON_1_TAIL[:2], SKELETON_1_TAIL[2:]],
                 [check.args[0] for check in checked_chunks.call_args_list])
+
+    def test_delete_batch_locks_each_chunk_before_checking_it(self):
+        self.fake_authentication()
+        calls = mock.Mock()
+
+        with mock.patch('catmaid.control.treenode.STATE_CHECK_CHUNK_SIZE', 2), \
+                mock.patch('catmaid.state.lock_nodes', wraps=lock_nodes) as lock, \
+                mock.patch('catmaid.state.check_state', wraps=check_state) as check:
+            calls.attach_mock(lock, 'lock')
+            calls.attach_mock(check, 'check')
+            response = self.delete_batch(SKELETON_1_TAIL,
+                    state=self.state_of(SKELETON_1_TAIL))
+
+        self.assertStatus(response)
+        # An edit between a chunk's check and its lock would go unnoticed.
+        self.assertEqual(['lock', 'check', 'lock', 'check'],
+                [name for name, _, _ in calls.mock_calls])
 
     def test_delete_batch_refuses_a_state_for_a_treenode_outside_the_batch(self):
         self.fake_authentication()
