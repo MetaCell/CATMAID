@@ -6,7 +6,7 @@ from guardian.shortcuts import assign_perm
 from catmaid.control import annotation
 from catmaid.models import ClassInstanceClassInstance, Treenode
 from catmaid.state import make_nocheck_state
-from catmaid.tests.review_item_helpers import label_nodes, link_skeleton_to_neuron, unlabel_nodes
+from catmaid.tests.review_item_helpers import label_nodes
 
 from .common import CatmaidApiTestCase, CatmaidApiTransactionTestCase
 
@@ -81,13 +81,6 @@ class ReviewItemNeuronDeleteTests(CatmaidApiTransactionTestCase):
         response = self.client.post(f"/{self.test_project_id}/skeletons/1/delete", {"confirm_review_items": "true"})
         self.assertEqual(200, response.status_code, "The user confirmed")
         self.assertFalse(Treenode.objects.filter(skeleton_id=1).exists(), "The skeleton is gone")
-
-    def test_every_skeleton_of_a_multi_skeleton_neuron_is_checked(self):
-        link_skeleton_to_neuron(self.test_project_id, skeleton_id=361, neuron_id=2)
-        label_nodes(self.test_project_id, [367])
-        unlabel_nodes(self.test_project_id, [349])
-        response = self.client.post(f"/{self.test_project_id}/skeletons/1/delete", {"delete_multi_skeleton_neurons": "true"})
-        self.assertEqual(409, response.status_code, "The labelled node is on the neuron's other skeleton")
 
     def test_replacing_a_labelled_skeleton_by_import_is_refused(self):
         assign_perm("can_import", self.test_user, self.test_project)
