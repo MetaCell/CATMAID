@@ -5,7 +5,7 @@ to confirm it, so NeuroGlass can tell the user how many review items would lose 
 """
 from typing import Iterable
 
-from django.db import connection
+from django.db import connection, transaction
 
 from catmaid.control.common import get_request_bool
 from catmaid.error import ClientError
@@ -71,11 +71,13 @@ def _chunks(values):
 
 
 def _label_instance(project_id: int, name: str, user) -> ClassInstance:
-    label_class = Class.objects.get(project_id=project_id, class_name="label")
+    # Serialize concurrent import batches before reading or creating label links.
+    label_class = Class.objects.select_for_update(no_key=True).get(project_id=project_id, class_name="label")
     label = ClassInstance.objects.filter(project_id=project_id, class_column=label_class, name=name).order_by("pk").first()
     return label or ClassInstance.objects.create(project_id=project_id, class_column=label_class, name=name, user=user)
 
 
+@transaction.atomic
 def label_treenodes(project_id: int, label_name: str, treenode_ids: Iterable[int], user) -> tuple[int, int]:
     """Label treenodes of one project, skipping those that carry the label already.
 

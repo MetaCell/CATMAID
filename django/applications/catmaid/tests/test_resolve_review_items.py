@@ -1,54 +1,53 @@
-import gzip
 import json
-import tempfile
-from pathlib import Path
 
-from django.core.management import call_command
-from django.core.management.base import CommandError
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
+from django.urls import resolve
+from guardian.shortcuts import assign_perm
 
-from catmaid.models import ClassInstance, Treenode, TreenodeClassInstance, User
+from catmaid.control.authentication import PermissionError
+from catmaid.error import ClientError
+from catmaid.models import ClassInstance, Project, Treenode, TreenodeClassInstance, User
 from catmaid.tests.common import init_consistent_data
 
 LABEL = "neuroglass:review-item"
 PROJECT = 3
 
 
-def point(role, x, y, z, anchor=None):
-    return {"role": role, "x": x, "y": y, "z": z, "anchor": anchor}
+def point(_role, x, y, z, anchor=None):
+    return {"x": x, "y": y, "z": z, "anchor": anchor}
 
 
 def row(line, kind, *points):
-    return {"line": line, "kind": kind, "confidence": 0.9, "priority": None, "description": "",
-            "points": list(points)}
+    return {"line": line, "kind": kind, "points": list(points)}
 
 
-class ResolveReviewItemsCommandTests(TestCase):
+class ResolveReviewItemsApiTests(TestCase):
     """NGLASS-2386 (planning page, phase 2 model): review items arrive as positions in nm, and the
     import matches each point to a unique stored float32 position in the study's project. It labels
     the matched nodes in the same transaction. Rows that cannot be placed are skipped with a reason.
-    If no rows resolve, the command fails before writing labels. In fixture project 3, skeleton 1
+    If no rows resolve, the batch writes no labels. In fixture project 3, skeleton 1
     is the chain 7 (root, 3590,3240,0) → 11 (3600,3250,9) → 13 (3600,3250,18) → 15 (3590,3250,27)."""
     fixtures = ["catmaid_testdata"]
 
     def setUp(self):
         init_consistent_data()
-        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.user = User.objects.create(username="review-item-resolver", is_superuser=True)
+        self.user = User.objects.create(username="review-item-resolver")
+        for project in Project.objects.filter(pk__in=(1, PROJECT)):
+            assign_perm("can_annotate", self.user, project)
+            assign_perm("can_annotate_with_token", self.user, project)
 
-    def resolve(self, rows, project_id=PROJECT):
-        points_path = self.directory / "points.jsonl.gz"
-        resolved_path, result_path = self.directory / "resolved.jsonl.gz", self.directory / "resolve-result.json"
-        with gzip.open(points_path, "wt") as handle:
-            handle.writelines(json.dumps(each) + "\n" for each in rows)
-        try:
-            call_command("resolve_review_items", "--project-id", str(project_id), "--label", LABEL,
-                         "--points", str(points_path), "--resolved", str(resolved_path),
-                         "--result", str(result_path), "--user-id", str(self.user.pk))
-        finally:
-            self.result = json.loads(result_path.read_text()) if result_path.exists() else None
-        with gzip.open(resolved_path, "rt") as handle:
-            self.resolved = [json.loads(line) for line in handle]
+    def resolve(self, rows, project_id=PROJECT, *, allowed=True, grant_project=None):
+        url = f"/{project_id}/review-items/resolve"
+        request = RequestFactory().post(url, {"rows": rows}, content_type="application/json")
+        request.user = self.user
+        if allowed:
+            request.neuroglass_identity = {"review_item_import": True, "project": grant_project or project_id}
+            request._is_token_authenticated = True
+        match = resolve(url)
+        response = match.func(request, **match.kwargs)
+        self.assertEqual(200, response.status_code, "A valid batch returns a resolution report")
+        self.result = json.loads(response.content)
+        self.resolved = self.result["resolved"]
         return self.result
 
     def anchors(self):
@@ -68,7 +67,7 @@ class ResolveReviewItemsCommandTests(TestCase):
         self.assertEqual([("a", 7, 3590), ("b", 11, 3600)], [
             (point["role"], point["anchor_id"], point["x"]) for point in self.resolved[0]["points"]
         ], "The start is the surviving parent and the flagged node is the cut target")
-        self.assertEqual(("succeeded", 1, 0), (result["outcome"], result["resolved"], result["skipped_count"]),
+        self.assertEqual((1, []), (len(result["resolved"]), result["skipped"]),
                          "One row placed, none skipped")
         self.assertEqual({7, 11}, self.labelled_ids(), "Both ends of the edge are labelled and protected")
 
@@ -119,8 +118,7 @@ class ResolveReviewItemsCommandTests(TestCase):
         self.assertEqual([[11, 237]], self.anchors(), "Points on skeletons 1 and 235 can be joined")
 
     def test_nodes_of_another_project_are_ignored(self):
-        with self.assertRaises(CommandError):
-            self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0))], project_id=1)
+        self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0))], project_id=1)
         self.assertEqual([(2, "no_node_at_position")], self.skipped(),
                          "Node 11 is in project 3; the study's project 1 has no node there")
 
@@ -131,13 +129,25 @@ class ResolveReviewItemsCommandTests(TestCase):
         self.assertEqual((0, 2), (result["labelled"], result["already"]), "A re-run adds no second label")
         self.assertEqual({11, 237}, self.labelled_ids(), "Both points' nodes carry the label")
 
-    def test_nothing_resolved_fails_and_labels_nothing(self):
-        with self.assertRaises(CommandError):
-            self.resolve([row(2, "merge_error", point("a", 3590.0, 3240.0, 0.0)),
-                          row(3, "merge_error", point("a", 9.0, 9.0, 9.0))])
-        self.assertEqual(("failed", "review_items_unresolved", 2),
-                         (self.result["outcome"], self.result["category"], self.result["skipped_count"]),
-                         "An import that places nothing is a failure, not an empty success")
+    def test_nothing_resolved_is_reported_and_labels_nothing(self):
+        self.resolve([row(2, "merge_error", point("a", 3590.0, 3240.0, 0.0)),
+                      row(3, "merge_error", point("a", 9.0, 9.0, 9.0))])
+        self.assertEqual([], self.resolved, "Even an empty batch result lets the worker continue to later batches")
         self.assertEqual([(2, "merge_node_is_root"), (3, "no_node_at_position")], self.skipped(),
                          "Each row says why it was skipped")
         self.assertEqual(set(), self.labelled_ids(), "Nothing is protected for items that will not exist")
+
+    def test_requires_an_import_grant_for_the_requested_project(self):
+        rows = [row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0))]
+        with self.assertRaises(PermissionError, msg="A normal session cannot set reserved tags"):
+            self.resolve(rows, allowed=False)
+        with self.assertRaises(PermissionError, msg="A grant for another project cannot set reserved tags here"):
+            self.resolve(rows, grant_project=PROJECT + 1)
+        self.assertEqual(set(), self.labelled_ids(), "Rejected requests never write tags")
+
+    def test_bad_rows_are_rejected_before_labelling_the_batch(self):
+        rows = [row(2, "merge_error", point("a", 3600, 3250, 9)),
+                row(3, "other", point("a", 1e100, 1, 1))]
+        with self.assertRaisesMessage(ClientError, "Invalid coordinates for row 3"):
+            self.resolve(rows)
+        self.assertEqual(set(), self.labelled_ids(), "An invalid batch cannot partly tag the project")

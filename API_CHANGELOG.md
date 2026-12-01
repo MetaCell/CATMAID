@@ -6,6 +6,12 @@ included in this changelog.
 
 ### Additions
 
+- `POST /{project_id}/review-items/resolve` accepts `rows` with a CSV line number,
+  error kind, and one or two points in project nanometres. Each point can include
+  an expected treenode ID as `anchor`. Send up to 500 rows per request with a
+  NeuroGlass review-import grant for the project. CATMAID returns resolved anchors
+  and skipped rows, and tags the accepted nodes in one transaction.
+
 - `POST /{project_id}/skeletons/annotate-nearest`:
   Send an unused literal `annotation` name, one `coordinate` (`[x, y, z]`), and
   a positive `radius` in project nanometres. An optional

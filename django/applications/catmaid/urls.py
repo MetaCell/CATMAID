@@ -17,7 +17,7 @@ from catmaid.control import (authentication, user, group, log, message, client,
         skeletonexport, treenodeexport, cropping, data_view, ontology,
         classification, notifications, roi, clustering, volume, noop,
         useranalytics, user_evaluation, search, graphexport, transaction,
-        graph2, circles, analytics, review, wiringdiagram, object, sampler,
+        graph2, circles, analytics, review, review_items, wiringdiagram, object, sampler,
         similarity, annotation_matching, nat, origin, point, landmarks, project_token, pointcloud, pointset)
 
 from catmaid.history import record_request_action as record_view
@@ -348,6 +348,8 @@ urlpatterns += [
     re_path(r'^(?P<project_id>\d+)/skeletons/(?P<skeleton_id>\d+)/neuron-details$', skeleton.neurondetails),
     re_path(r'^(?P<project_id>\d+)/skeletons/(?P<skeleton_id>\d+)/delete$', skeleton.delete_skeleton),
     re_path(r'^(?P<project_id>\d+)/skeleton/split$', record_view("skeletons.split")(skeleton.split_skeleton)),
+    re_path(r'^(?P<project_id>\d+)/review-items/resolve$',
+            record_view("reviewitems.resolve", method="POST")(review_items.resolve_review_items)),
     re_path(r'^(?P<project_id>\d+)/skeleton/ancestry$', skeleton.skeleton_ancestry),
     re_path(r'^(?P<project_id>\d+)/skeleton/join$', record_view("skeletons.merge")(skeleton.join_skeleton)),
     re_path(r'^(?P<project_id>\d+)/skeleton/reroot$', record_view("skeletons.reroot")(skeleton.reroot_skeleton)),
