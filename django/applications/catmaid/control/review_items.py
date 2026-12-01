@@ -141,5 +141,5 @@ def resolve_review_items(request, project_id):
                 })
             resolved.append({"line": record["line"], "points": points})
         anchors = [point["anchor_id"] for record in resolved for point in record["points"]]
-        labelled, already = label_treenodes(project_id, REVIEW_ITEM_LABEL, anchors, request.user)
-    return JsonResponse({"resolved": resolved, "skipped": skipped, "labelled": labelled, "already": already})
+        label_treenodes(project_id, REVIEW_ITEM_LABEL, anchors, request.user)
+    return JsonResponse({"resolved": resolved, "skipped": skipped})

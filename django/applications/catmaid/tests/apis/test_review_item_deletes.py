@@ -58,6 +58,27 @@ class ReviewItemDeleteTests(CatmaidApiTestCase):
         self.assertEqual(200, self.delete_node(349, confirm_review_items="true").status_code, "The user confirmed")
         self.assertFalse(Treenode.objects.filter(pk=349).exists(), "The node is gone")
 
+    def test_batch_delete_checks_review_item_confirmation_before_deleting_any_node(self):
+        created = self.client.post(f"/{self.test_project_id}/treenodes/create-batch", {
+            "parent_id": 349, "state": make_nocheck_state(),
+            "nodes": json.dumps([[1, 2, 3, -1], [4, 5, 6, 0]]),
+        })
+        self.assertEqual(200, created.status_code, created.content)
+        nodes = created.json()["treenode_ids"]
+        label_nodes(self.test_project_id, [nodes[-1]])
+        url = f"/{self.test_project_id}/treenodes/delete-batch"
+        params = {"treenode_ids": nodes, "state": make_nocheck_state()}
+
+        response = self.client.post(url, params)
+
+        self.assertEqual(409, response.status_code, response.content)
+        self.assertEqual("ReviewItemNodesProtected", response.json()["type"], "Use the ordinary review-item conflict")
+        self.assertEqual([nodes[-1]], response.json()["meta"]["treenode_ids"], "Only the tagged leaf needs protection")
+        self.assertEqual(2, Treenode.objects.filter(pk__in=nodes).count(), "The whole batch stays intact")
+        confirmed = self.client.post(url, {**params, "confirm_review_items": "true"})
+        self.assertEqual(200, confirmed.status_code, confirmed.content)
+        self.assertFalse(Treenode.objects.filter(pk__in=nodes).exists(), "The confirmed request deletes both nodes")
+
     def test_unlabelled_nodes_are_unaffected(self):
         self.assertEqual(200, self.delete_node(13).status_code, "Other nodes delete as before")
 

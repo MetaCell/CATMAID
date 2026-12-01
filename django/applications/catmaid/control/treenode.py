@@ -1086,7 +1086,8 @@ def delete_treenodes_batch(request:HttpRequest, project_id=None) -> JsonResponse
     acquisition timeouts return a retryable 409 with meta.code
     "edit_lock_timeout". As with treenode/delete, the user needs permission to
     edit the treenodes and their neuron, and treenodes that a sampler uses
-    cannot be deleted.
+    cannot be deleted. A batch that would delete a protected review-item node
+    returns 409 ReviewItemNodesProtected unless confirm_review_items is true.
     ---
     parameters:
       - name: treenode_ids
@@ -1103,6 +1104,10 @@ def delete_treenodes_batch(request:HttpRequest, project_id=None) -> JsonResponse
           check.
         type: string
         required: true
+        paramType: form
+      - name: confirm_review_items
+        description: Confirm deletion of treenodes referenced by NeuroGlass review items.
+        type: boolean
         paramType: form
     type:
       deleted_treenode_ids:
@@ -1170,6 +1175,8 @@ def delete_treenodes_batch(request:HttpRequest, project_id=None) -> JsonResponse
         # several.
         hung_from = {parent for parent in parents.values() if parent not in parents}
         parent_id = hung_from.pop() if len(hung_from) == 1 else None
+    guard_review_item_nodes(project_id, confirmed=review_items_confirmed(request),
+            treenode_ids=treenode_ids)
     parent_edition_time = None
     if parent_id is not None:
         parent_edition_time = Treenode.objects.values_list('edition_time',

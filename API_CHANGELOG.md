@@ -81,7 +81,8 @@ included in this changelog.
   annotations on the original skeleton. Annotation selections distribute ordinary
   annotations and cannot introduce task links.
 
-- `POST /{project_id}/treenode/delete`, `POST /{project_id}/neuron/{neuron_id}/delete`,
+- `POST /{project_id}/treenode/delete`, `POST /{project_id}/treenodes/delete-batch`,
+  `POST /{project_id}/neuron/{neuron_id}/delete`,
   `POST /{project_id}/skeletons/{skeleton_id}/delete` and `POST /{project_id}/skeletons/import`
   (when it replaces an existing skeleton): a request that would remove a treenode labelled
   `neuroglass:review-item` returns HTTP 409 with type `ReviewItemNodesProtected` and

@@ -6,7 +6,7 @@ from guardian.shortcuts import assign_perm
 
 from catmaid.control.authentication import PermissionError
 from catmaid.error import ClientError
-from catmaid.models import ClassInstance, Project, Treenode, TreenodeClassInstance, User
+from catmaid.models import Project, Treenode, TreenodeClassInstance, User
 from catmaid.tests.common import init_consistent_data
 
 LABEL = "neuroglass:review-item"
@@ -56,11 +56,14 @@ class ResolveReviewItemsApiTests(TestCase):
     def skipped(self):
         return [(each["line"], each["reason"]) for each in self.result["skipped"]]
 
-    def labelled_ids(self):
-        return set(TreenodeClassInstance.objects.filter(
+    def label_links(self):
+        return TreenodeClassInstance.objects.filter(
             project_id=PROJECT, relation__relation_name="labeled_as",
-            class_instance__in=ClassInstance.objects.filter(project_id=PROJECT, name=LABEL),
-        ).values_list("treenode_id", flat=True))
+            class_instance__name=LABEL,
+        )
+
+    def labelled_ids(self):
+        return set(self.label_links().values_list("treenode_id", flat=True))
 
     def test_cut_uses_the_parent_as_start_and_the_flagged_node_as_target(self):
         result = self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0))])
@@ -126,7 +129,8 @@ class ResolveReviewItemsApiTests(TestCase):
         rows = [row(2, "split_error", point("a", 3600.0, 3250.0, 9.0), point("b", 1065.0, 3035.0, 0.0))]
         self.resolve(rows)
         result = self.resolve(rows)
-        self.assertEqual((0, 2), (result["labelled"], result["already"]), "A re-run adds no second label")
+        self.assertEqual({"resolved", "skipped"}, result.keys(), "Only placement results are part of the API response")
+        self.assertEqual(2, self.label_links().count(), "A re-run adds no second label")
         self.assertEqual({11, 237}, self.labelled_ids(), "Both points' nodes carry the label")
 
     def test_nothing_resolved_is_reported_and_labels_nothing(self):
