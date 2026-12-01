@@ -63,12 +63,14 @@ class ResolveReviewItemsCommandTests(TestCase):
             class_instance__in=ClassInstance.objects.filter(project_id=PROJECT, name=LABEL),
         ).values_list("treenode_id", flat=True))
 
-    def test_position_resolves_to_its_node(self):
+    def test_cut_uses_the_parent_as_start_and_the_flagged_node_as_target(self):
         result = self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0))])
-        self.assertEqual([[11]], self.anchors(), "The point sits on treenode 11, which becomes its anchor")
+        self.assertEqual([("a", 7, 3590), ("b", 11, 3600)], [
+            (point["role"], point["anchor_id"], point["x"]) for point in self.resolved[0]["points"]
+        ], "The start is the surviving parent and the flagged node is the cut target")
         self.assertEqual(("succeeded", 1, 0), (result["outcome"], result["resolved"], result["skipped_count"]),
                          "One row placed, none skipped")
-        self.assertEqual({11}, self.labelled_ids(), "The anchor is protected before any item points to it")
+        self.assertEqual({7, 11}, self.labelled_ids(), "Both ends of the edge are labelled and protected")
 
     def test_float32_match_wins_with_two_nearby_nodes(self):
         Treenode.objects.filter(pk__in=[11, 13]).update(location_x=16_777_218, location_z=27)
@@ -76,8 +78,8 @@ class ResolveReviewItemsCommandTests(TestCase):
 
         self.resolve([row(2, "merge_error", point("a", 16_777_217.0, 3250.0, 27.0))])
 
-        self.assertEqual([[15]], self.anchors())
-        self.assertEqual({15}, self.labelled_ids())
+        self.assertEqual([[13, 15]], self.anchors())
+        self.assertEqual({13, 15}, self.labelled_ids())
 
     def test_nodes_at_same_stored_position_are_ambiguous(self):
         Treenode.objects.filter(pk=13).update(location_z=9)
@@ -86,22 +88,22 @@ class ResolveReviewItemsCommandTests(TestCase):
                       row(3, "merge_error", point("a", 3590.0, 3250.0, 27.0))])
 
         self.assertEqual([(2, "ambiguous_position")], self.skipped())
-        self.assertEqual([[15]], self.anchors())
-        self.assertEqual({15}, self.labelled_ids())
+        self.assertEqual([[13, 15]], self.anchors())
+        self.assertEqual({13, 15}, self.labelled_ids())
 
     def test_nearby_node_at_different_position_is_skipped(self):
         self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 10.0)),
                       row(3, "merge_error", point("a", 3600.0, 3250.0, 9.0))])
 
         self.assertEqual([(2, "no_node_at_position")], self.skipped())
-        self.assertEqual([[11]], self.anchors())
+        self.assertEqual([[7, 11]], self.anchors())
 
     def test_given_anchor_must_match(self):
         self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0, anchor=13)),
                       row(3, "merge_error", point("a", 3600.0, 3250.0, 18.0, anchor=13))])
         self.assertEqual([(2, "anchor_mismatch")], self.skipped(),
                          "The file says node 13 but the position holds node 11: the row is not trusted")
-        self.assertEqual([[13]], self.anchors(), "A matching anchor resolves")
+        self.assertEqual([[11, 13]], self.anchors(), "A matching anchor resolves the cut target and its parent")
 
     def test_merge_error_at_root_is_skipped(self):
         self.resolve([row(2, "merge_error", point("a", 3590.0, 3240.0, 0.0)),

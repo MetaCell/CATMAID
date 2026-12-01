@@ -8,6 +8,7 @@ in the same transaction as the lookup.
 import gzip
 import json
 from pathlib import Path
+from typing import NamedTuple
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
@@ -22,7 +23,8 @@ MERGE_ERROR, SPLIT_ERROR = "merge_error", "split_error"
 # Use the treenode_edge GiST index to narrow the search and then compare the node coordinates.
 # Two nodes at the same stored position are enough to report ambiguity.
 NODES_AT_POSITION = """
-    SELECT p.idx, t.id, t.skeleton_id, t.parent_id
+    SELECT p.idx, t.id, t.skeleton_id, t.parent_id,
+           parent.location_x, parent.location_y, parent.location_z
     FROM unnest(%(idx)s::int[], %(x)s::real[], %(y)s::real[], %(z)s::real[]) AS p(idx, x, y, z)
     CROSS JOIN LATERAL (
         SELECT t.id, t.skeleton_id, t.parent_id
@@ -35,11 +37,21 @@ NODES_AT_POSITION = """
           AND t.location_z = p.z
         LIMIT 2
     ) t
+    LEFT JOIN treenode parent ON parent.id = t.parent_id AND parent.project_id = %(project)s
 """
 
 
+class LocatedNode(NamedTuple):
+    id: int
+    skeleton_id: int
+    parent_id: int | None
+    parent_x: float | None
+    parent_y: float | None
+    parent_z: float | None
+
+
 def nodes_at_positions(project_id: int, positions: list[tuple[float, float, float]]):
-    """Return up to two (treenode, skeleton, parent) matches at each stored position."""
+    """Return up to two matches with their parents at each stored position."""
     found = [[] for _ in positions]
     with connection.cursor() as cursor:
         for start in range(0, len(positions), BATCH):
@@ -48,23 +60,23 @@ def nodes_at_positions(project_id: int, positions: list[tuple[float, float, floa
                 "project": project_id, "idx": list(range(start, start + len(batch))),
                 "x": [x for x, _, _ in batch], "y": [y for _, y, _ in batch], "z": [z for _, _, z in batch],
             })
-            for index, treenode_id, skeleton_id, parent_id in cursor.fetchall():
-                found[index].append((treenode_id, skeleton_id, parent_id))
+            for index, *node in cursor.fetchall():
+                found[index].append(LocatedNode(*node))
     return found
 
 
-def skip_reason(record: dict, nodes: list[list[tuple[int, int, int | None]]]) -> str | None:
+def skip_reason(record: dict, nodes: list[list[LocatedNode]]) -> str | None:
     """Why a row cannot be placed, given the candidates of each of its points; None when it can."""
     for point, candidates in zip(record["points"], nodes):
         if not candidates:
             return "no_node_at_position"
         if len(candidates) > 1:
             return "ambiguous_position"
-        if point.get("anchor") is not None and int(point["anchor"]) != candidates[0][0]:
+        if point.get("anchor") is not None and int(point["anchor"]) != candidates[0].id:
             return "anchor_mismatch"
-    if record["kind"] == MERGE_ERROR and nodes[0][0][2] is None:
+    if record["kind"] == MERGE_ERROR and nodes[0][0].parent_id is None:
         return "merge_node_is_root"
-    if record["kind"] == SPLIT_ERROR and len({candidates[0][1] for candidates in nodes}) == 1:
+    if record["kind"] == SPLIT_ERROR and len({candidates[0].skeleton_id for candidates in nodes}) == 1:
         return "split_same_skeleton"
     return None
 
@@ -101,8 +113,16 @@ class Command(BaseCommand):
                 if reason:
                     skipped.append({"line": record["line"], "reason": reason})
                     continue
-                resolved.append({**record, "points": [
-                    {**point, "anchor_id": found[0][0]} for point, found in zip(record["points"], nodes)]})
+                points = [{**point, "anchor_id": found[0].id}
+                          for point, found in zip(record["points"], nodes)]
+                if record["kind"] == MERGE_ERROR:
+                    child = nodes[0][0]
+                    points[0]["role"] = "b"
+                    points.insert(0, {
+                        "role": "a", "anchor_id": child.parent_id,
+                        "x": child.parent_x, "y": child.parent_y, "z": child.parent_z,
+                    })
+                resolved.append({**record, "points": points})
             report = {"resolved": len(resolved), "skipped": skipped[:MAX_REPORTED], "skipped_count": len(skipped)}
             if not resolved:
                 result_path.write_text(json.dumps({
