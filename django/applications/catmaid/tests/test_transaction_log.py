@@ -231,3 +231,49 @@ class TransactionLogTests(TransactionTestCase, AssertStatusMixin):
         self.assertAlmostEqual(6.2, txid_locaton_2['x'], 5)
         self.assertAlmostEqual(11.2, txid_locaton_2['y'], 5)
         self.assertAlmostEqual(16.2, txid_locaton_2['z'], 5)
+
+    def get_skeletons(self, txid, exec_time, label):
+        """Get the skeletons a transaction changed."""
+        response = self.client.get(f'/{self.project.id}/transactions/skeletons', {
+            'transaction_id': txid,
+            'execution_time': exec_time,
+            'label': label,
+        })
+        self.assertStatus(response)
+        return response.json()
+
+    @skipUnless(getattr(settings, 'HISTORY_TRACKING', True), 'History tracking is not enabled')
+    def test_lookup_treenode_batches(self):
+        """The location and skeletons of a batch create and a batch delete can
+        be retrieved through the transaction log."""
+        cursor = connection.cursor()
+
+        response = self.client.post(f'/{self.project.id}/treenodes/create-batch', {
+            'nodes': json.dumps([[5.5, 10.5, 15.5, -1], [6.5, 10.5, 15.5, 0]]),
+            'state': make_nocheck_state(),
+        })
+        transaction.commit()
+        self.assertStatus(response)
+        created = response.json()
+        skeleton_id = created['skeleton_id']
+
+        response = self.client.post(f'/{self.project.id}/treenodes/delete-batch', {
+            **{f'treenode_ids[{index}]': treenode_id
+                    for index, treenode_id in enumerate(created['treenode_ids'])},
+            'state': make_nocheck_state(),
+        })
+        transaction.commit()
+        self.assertStatus(response)
+
+        entries = {entry[0]['label']: entry[0]
+                for entry in self.get_tx_entries(cursor)}
+        for label in ('treenodes.create_batch', 'treenodes.remove_batch'):
+            with self.subTest(label=label):
+                entry = entries[label]
+                location = self.get_location(entry['transaction_id'],
+                        entry['execution_time'], label)
+                self.assertIn((location['x'], location['y'], location['z']),
+                        [(5.5, 10.5, 15.5), (6.5, 10.5, 15.5)])
+                skeletons = self.get_skeletons(entry['transaction_id'],
+                        entry['execution_time'], label)
+                self.assertEqual([skeleton_id], skeletons['skeleton_ids'])
