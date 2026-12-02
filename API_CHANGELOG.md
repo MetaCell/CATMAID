@@ -6,6 +6,12 @@ included in this changelog.
 
 ### Additions
 
+- `POST /{project_id}/review-items/resolve` accepts `rows` with a CSV line number,
+  error kind, and one or two points in project nanometres. Each point can include
+  an expected treenode ID as `anchor`. Send up to 500 rows per request with a
+  NeuroGlass review-import grant for the project. CATMAID returns resolved anchors
+  and skipped rows, and tags the accepted nodes in one transaction.
+
 - `POST /{project_id}/treenodes/create-batch`:
   Create 1 to 10,000 treenodes in one transaction: either every node is
   created or none is. `nodes` is a JSON list of
@@ -74,6 +80,19 @@ included in this changelog.
 - `POST /{project_id}/skeleton/split` keeps existing NeuroGlass task
   annotations on the original skeleton. Annotation selections distribute ordinary
   annotations and cannot introduce task links.
+
+- `POST /{project_id}/treenode/delete`, `POST /{project_id}/treenodes/delete-batch`,
+  `POST /{project_id}/neuron/{neuron_id}/delete`,
+  `POST /{project_id}/skeletons/{skeleton_id}/delete` and `POST /{project_id}/skeletons/import`
+  (when it replaces an existing skeleton): a request that would remove a treenode labelled
+  `neuroglass:review-item` returns HTTP 409 with type `ReviewItemNodesProtected` and
+  `meta: {label, count, treenode_ids}` (at most 1000 IDs), unless it sends
+  `confirm_review_items=true`.
+
+- `POST /{project_id}/label/{ntype}/{location_id}/update` and `.../remove` reject attempts to
+  add or explicitly remove the reserved `neuroglass:review-item` label with HTTP 403. Replacing
+  the tag list preserves the reserved label when it is omitted. NeuroGlass manages the label
+  through `resolve_review_items` and `prune_treenode_labels`.
 
 - `GET|POST /{project_id}/skeletons/compact-detail`:
   The new parameter 'with_edition_times' can now be used to return the edition
