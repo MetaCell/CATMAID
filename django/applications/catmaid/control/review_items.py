@@ -19,8 +19,9 @@ from catmaid.review_items import REVIEW_ITEM_LABEL, label_treenodes
 
 MAX_ROWS = 500
 FLOAT32_MAX = 3.4028234663852886e38
-MERGE_ERROR, SPLIT_ERROR, OTHER = "merge_error", "split_error", "other"
-POINT_COUNTS = {MERGE_ERROR: (1,), SPLIT_ERROR: (2,), OTHER: (1, 2)}
+SPLIT_SUGGESTION = "split_suggestion"
+MERGE_SUGGESTION = "merge_suggestion"
+POINT_COUNTS = {SPLIT_SUGGESTION: (1,), MERGE_SUGGESTION: (2,), "other": (1, 2)}
 
 # Use the treenode_edge GiST index to narrow the search and then compare the node coordinates.
 # Two nodes at the same stored position are enough to report ambiguity.
@@ -74,10 +75,10 @@ def skip_reason(record: dict, nodes: list[list[LocatedNode]]) -> str | None:
             return "ambiguous_position"
         if point.get("anchor") is not None and int(point["anchor"]) != candidates[0].id:
             return "anchor_mismatch"
-    if record["kind"] == MERGE_ERROR and nodes[0][0].parent_id is None:
-        return "merge_node_is_root"
-    if record["kind"] == SPLIT_ERROR and len({candidates[0].skeleton_id for candidates in nodes}) == 1:
-        return "split_same_skeleton"
+    if record["kind"] == SPLIT_SUGGESTION and nodes[0][0].parent_id is None:
+        return "split_node_is_root"
+    if record["kind"] == MERGE_SUGGESTION and len({candidates[0].skeleton_id for candidates in nodes}) == 1:
+        return "merge_same_skeleton"
     return None
 
 
@@ -132,7 +133,7 @@ def resolve_review_items(request, project_id):
                 continue
             points = [{"role": role, "x": point["x"], "y": point["y"], "z": point["z"], "anchor_id": found[0].id}
                       for role, point, found in zip(("a", "b"), record["points"], nodes)]
-            if record["kind"] == MERGE_ERROR:
+            if record["kind"] == SPLIT_SUGGESTION:
                 child = nodes[0][0]
                 points[0]["role"] = "b"
                 points.insert(0, {
