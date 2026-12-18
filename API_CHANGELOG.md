@@ -7,10 +7,16 @@ included in this changelog.
 ### Additions
 
 - `POST /{project_id}/review-items/resolve` accepts `rows` with a CSV line number,
-  error kind, and one or two points in project nanometres. Each point can include
-  an expected treenode ID as `anchor`. Send up to 500 rows per request with a
-  NeuroGlass review-import grant for the project. CATMAID returns resolved anchors
-  and skipped rows, and tags the accepted nodes in one transaction.
+  a suggested action as `kind`, and points in project nanometres. Each point can
+  include an expected treenode ID as `anchor`. Send up to 500 rows per request
+  with a NeuroGlass review-import grant for the project. CATMAID returns resolved
+  anchors and skipped rows, and tags the accepted nodes in one transaction.
+  Unknown kinds and invalid point counts reject the entire batch.
+  - `split_suggestion` takes one node. CATMAID returns and tags both that node
+    and its parent. A root is skipped with `split_node_is_root`.
+  - `merge_suggestion` takes two nodes. A pair on the same skeleton is skipped
+    with `merge_same_skeleton`.
+  - `other` takes one or two nodes.
 
 - `POST /{project_id}/treenodes/create-batch`:
   Create 1 to 10,000 treenodes in one transaction: either every node is

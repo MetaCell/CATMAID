@@ -13,7 +13,7 @@ LABEL = "neuroglass:review-item"
 PROJECT = 3
 
 
-def point(_role, x, y, z, anchor=None):
+def point(x, y, z, anchor=None):
     return {"x": x, "y": y, "z": z, "anchor": anchor}
 
 
@@ -65,20 +65,45 @@ class ResolveReviewItemsApiTests(TestCase):
     def labelled_ids(self):
         return set(self.label_links().values_list("treenode_id", flat=True))
 
-    def test_cut_uses_the_parent_as_start_and_the_flagged_node_as_target(self):
-        result = self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0))])
+    def test_split_resolves_one_node_and_its_parent(self):
+        result = self.resolve([row(2, "split_suggestion", point(3600.0, 3250.0, 9.0))])
         self.assertEqual([("a", 7, 3590), ("b", 11, 3600)], [
             (point["role"], point["anchor_id"], point["x"]) for point in self.resolved[0]["points"]
-        ], "The start is the surviving parent and the flagged node is the cut target")
+        ], "The edge includes the parent and the supplied node")
         self.assertEqual((1, []), (len(result["resolved"]), result["skipped"]),
                          "One row placed, none skipped")
         self.assertEqual({7, 11}, self.labelled_ids(), "Both ends of the edge are labelled and protected")
+
+    def test_merge_and_other_preserve_the_supplied_nodes(self):
+        first = point(3600, 3250, 9)
+        second = point(1065, 3035, 0)
+        self.resolve([row(2, "merge_suggestion", second, first),
+                      row(3, "other", first),
+                      row(4, "other", first, second)])
+        self.assertEqual([[237, 11], [11], [11, 237]], self.anchors())
+        self.assertEqual({11, 237}, self.labelled_ids())
+
+    def test_invalid_kinds_and_point_counts_reject_the_batch(self):
+        first = point(3600, 3250, 9)
+        second = point(1065, 3035, 0)
+        for invalid in (
+            row(3, "merge_error", first),
+            row(3, "split_error", first, second),
+            row(3, "merge_suggestion", first),
+            row(3, "split_suggestion", first, second),
+            row(3, "other"),
+            row(3, "other", first, second, first),
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesMessage(ClientError, "Invalid kind or point count for row 3"):
+                    self.resolve([row(2, "other", first), invalid])
+        self.assertEqual(set(), self.labelled_ids())
 
     def test_float32_match_wins_with_two_nearby_nodes(self):
         Treenode.objects.filter(pk__in=[11, 13]).update(location_x=16_777_218, location_z=27)
         Treenode.objects.filter(pk=15).update(location_x=16_777_216)
 
-        self.resolve([row(2, "merge_error", point("a", 16_777_217.0, 3250.0, 27.0))])
+        self.resolve([row(2, "split_suggestion", point(16_777_217.0, 3250.0, 27.0))])
 
         self.assertEqual([[13, 15]], self.anchors())
         self.assertEqual({13, 15}, self.labelled_ids())
@@ -86,47 +111,47 @@ class ResolveReviewItemsApiTests(TestCase):
     def test_nodes_at_same_stored_position_are_ambiguous(self):
         Treenode.objects.filter(pk=13).update(location_z=9)
 
-        self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0, anchor=11)),
-                      row(3, "merge_error", point("a", 3590.0, 3250.0, 27.0))])
+        self.resolve([row(2, "split_suggestion", point(3600.0, 3250.0, 9.0, anchor=11)),
+                      row(3, "split_suggestion", point(3590.0, 3250.0, 27.0))])
 
         self.assertEqual([(2, "ambiguous_position")], self.skipped())
         self.assertEqual([[13, 15]], self.anchors())
         self.assertEqual({13, 15}, self.labelled_ids())
 
     def test_nearby_node_at_different_position_is_skipped(self):
-        self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 10.0)),
-                      row(3, "merge_error", point("a", 3600.0, 3250.0, 9.0))])
+        self.resolve([row(2, "split_suggestion", point(3600.0, 3250.0, 10.0)),
+                      row(3, "split_suggestion", point(3600.0, 3250.0, 9.0))])
 
         self.assertEqual([(2, "no_node_at_position")], self.skipped())
         self.assertEqual([[7, 11]], self.anchors())
 
     def test_given_anchor_must_match(self):
-        self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0, anchor=13)),
-                      row(3, "merge_error", point("a", 3600.0, 3250.0, 18.0, anchor=13))])
+        self.resolve([row(2, "split_suggestion", point(3600.0, 3250.0, 9.0, anchor=13)),
+                      row(3, "split_suggestion", point(3600.0, 3250.0, 18.0, anchor=13))])
         self.assertEqual([(2, "anchor_mismatch")], self.skipped(),
                          "The file says node 13 but the position holds node 11: the row is not trusted")
         self.assertEqual([[11, 13]], self.anchors(), "A matching anchor resolves the cut target and its parent")
 
-    def test_merge_error_at_root_is_skipped(self):
-        self.resolve([row(2, "merge_error", point("a", 3590.0, 3240.0, 0.0)),
-                       row(3, "merge_error", point("a", 3600.0, 3250.0, 9.0))])
-        self.assertEqual([(2, "merge_node_is_root")], self.skipped(),
-                         "A merge error is fixed by cutting above its node; a root has nothing above it")
+    def test_split_suggestion_at_root_is_skipped(self):
+        self.resolve([row(2, "split_suggestion", point(3590.0, 3240.0, 0.0)),
+                       row(3, "split_suggestion", point(3600.0, 3250.0, 9.0))])
+        self.assertEqual([(2, "split_node_is_root")], self.skipped(),
+                         "A root has no parent edge to split")
 
-    def test_split_error_on_one_skeleton_is_skipped(self):
-        self.resolve([row(2, "split_error", point("a", 3600.0, 3250.0, 9.0), point("b", 3600.0, 3250.0, 18.0)),
-                      row(3, "split_error", point("a", 3600.0, 3250.0, 9.0), point("b", 1065.0, 3035.0, 0.0))])
-        self.assertEqual([(2, "split_same_skeleton")], self.skipped(),
+    def test_merge_suggestion_on_one_skeleton_is_skipped(self):
+        self.resolve([row(2, "merge_suggestion", point(3600.0, 3250.0, 9.0), point(3600.0, 3250.0, 18.0)),
+                      row(3, "merge_suggestion", point(3600.0, 3250.0, 9.0), point(1065.0, 3035.0, 0.0))])
+        self.assertEqual([(2, "merge_same_skeleton")], self.skipped(),
                          "Joining a skeleton to itself would make a loop")
         self.assertEqual([[11, 237]], self.anchors(), "Points on skeletons 1 and 235 can be joined")
 
     def test_nodes_of_another_project_are_ignored(self):
-        self.resolve([row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0))], project_id=1)
+        self.resolve([row(2, "split_suggestion", point(3600.0, 3250.0, 9.0))], project_id=1)
         self.assertEqual([(2, "no_node_at_position")], self.skipped(),
                          "Node 11 is in project 3; the study's project 1 has no node there")
 
     def test_resolved_nodes_are_labelled_once(self):
-        rows = [row(2, "split_error", point("a", 3600.0, 3250.0, 9.0), point("b", 1065.0, 3035.0, 0.0))]
+        rows = [row(2, "merge_suggestion", point(3600.0, 3250.0, 9.0), point(1065.0, 3035.0, 0.0))]
         self.resolve(rows)
         result = self.resolve(rows)
         self.assertEqual({"resolved", "skipped"}, result.keys(), "Only placement results are part of the API response")
@@ -134,15 +159,15 @@ class ResolveReviewItemsApiTests(TestCase):
         self.assertEqual({11, 237}, self.labelled_ids(), "Both points' nodes carry the label")
 
     def test_nothing_resolved_is_reported_and_labels_nothing(self):
-        self.resolve([row(2, "merge_error", point("a", 3590.0, 3240.0, 0.0)),
-                      row(3, "merge_error", point("a", 9.0, 9.0, 9.0))])
+        self.resolve([row(2, "split_suggestion", point(3590.0, 3240.0, 0.0)),
+                      row(3, "split_suggestion", point(9.0, 9.0, 9.0))])
         self.assertEqual([], self.resolved, "Even an empty batch result lets the worker continue to later batches")
-        self.assertEqual([(2, "merge_node_is_root"), (3, "no_node_at_position")], self.skipped(),
+        self.assertEqual([(2, "split_node_is_root"), (3, "no_node_at_position")], self.skipped(),
                          "Each row says why it was skipped")
         self.assertEqual(set(), self.labelled_ids(), "Nothing is protected for items that will not exist")
 
     def test_requires_an_import_grant_for_the_requested_project(self):
-        rows = [row(2, "merge_error", point("a", 3600.0, 3250.0, 9.0))]
+        rows = [row(2, "split_suggestion", point(3600.0, 3250.0, 9.0))]
         with self.assertRaises(PermissionError, msg="A normal session cannot set reserved tags"):
             self.resolve(rows, allowed=False)
         with self.assertRaises(PermissionError, msg="A grant for another project cannot set reserved tags here"):
@@ -150,8 +175,8 @@ class ResolveReviewItemsApiTests(TestCase):
         self.assertEqual(set(), self.labelled_ids(), "Rejected requests never write tags")
 
     def test_bad_rows_are_rejected_before_labelling_the_batch(self):
-        rows = [row(2, "merge_error", point("a", 3600, 3250, 9)),
-                row(3, "other", point("a", 1e100, 1, 1))]
+        rows = [row(2, "split_suggestion", point(3600, 3250, 9)),
+                row(3, "other", point(1e100, 1, 1))]
         with self.assertRaisesMessage(ClientError, "Invalid coordinates for row 3"):
             self.resolve(rows)
         self.assertEqual(set(), self.labelled_ids(), "An invalid batch cannot partly tag the project")
